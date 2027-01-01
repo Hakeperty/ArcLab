@@ -1,0 +1,44 @@
+// The arithmetic of the checker. Each contract says that the result is the exact one, rounded down, without dividing.
+
+// The current through a resistor: millivolts and milliohms give microamperes.
+fn current_of(volt: i64, ohm: i64) -> (r: i64)
+  requires 0 <= volt and volt <= 100_000 and 1 <= ohm and ohm <= 1_000_000_000_000
+  ensures 0 <= r and r * ohm <= volt * 1_000_000 and volt * 1_000_000 < r * ohm + ohm
+{
+  return volt * 1_000_000 / ohm;
+}
+
+// The heat in a resistor: millivolts and milliohms give microwatts.
+fn heat_of(volt: i64, ohm: i64) -> (r: i64)
+  requires 0 <= volt and volt <= 100_000 and 1 <= ohm and ohm <= 1_000_000_000_000
+  ensures 0 <= r and r * ohm <= volt * volt * 1_000 and volt * volt * 1_000 < r * ohm + ohm
+{
+  return volt * volt * 1_000 / ohm;
+}
+
+// The heat in a regulator: millivolts across it and microamperes through it give microwatts.
+fn regulator_heat(volt: i64, amp: i64) -> (r: i64)
+  requires 0 <= volt and volt <= 100_000 and 0 <= amp and amp <= 1_000_000_000_000
+  ensures 1_000 * r <= volt * amp and volt * amp < 1_000 * r + 1_000
+{
+  return volt * amp / 1_000;
+}
+
+// The nearest value from low to high.
+fn between(x: i64, low: i64, high: i64) -> (r: i64)
+  requires low <= high
+  ensures low <= r and r <= high
+  ensures (low <= x and x <= high) implies r == x
+{
+  if x < low { return low; }
+  if x > high { return high; }
+  return x;
+}
+
+// Adds two amounts and stops at the largest that the checker works with.
+fn plus(a: i64, b: i64) -> (r: i64)
+  ensures 0 <= r and r <= 1_000_000_000_000
+  ensures (0 <= a and 0 <= b and a + b <= 1_000_000_000_000) implies r == a + b
+{
+  return between(between(a, 0, 1_000_000_000_000) + between(b, 0, 1_000_000_000_000), 0, 1_000_000_000_000);
+}

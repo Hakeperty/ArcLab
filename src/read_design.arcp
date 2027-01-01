@@ -1,0 +1,361 @@
+// Reads a design: `board`, `supply`, `ground`, `part`, `net` and `nc` lines. docs/format.md says what they look like.
+use "library/text.arcp";
+use "words.arcp";
+use "table.arcp";
+
+fn find_part(t: [u8], parts: [Part], n: u64, from: u64, to: u64) -> (r: u64)
+{
+  let mut k: u64 = 0;
+  while k < n and k < parts.len
+    decreases n - k
+  {
+    if parts[k].kind != FEED and same_name(t, parts[k].from, parts[k].to, from, to) { return k; }
+    k += 1;
+  }
+  return NONE;
+}
+
+fn find_net(t: [u8], nets: [Net], n: u64, from: u64, to: u64) -> (r: u64)
+  ensures r < n or r == NONE
+{
+  let mut k: u64 = 0;
+  while k < n and k < nets.len
+    decreases n - k
+  {
+    if same_name(t, nets[k].from, nets[k].to, from, to) { return k; }
+    k += 1;
+  }
+  return NONE;
+}
+
+fn find_chip(t: [u8], chips: [Chip], n: u64, from: u64, to: u64) -> (r: u64)
+{
+  let mut k: u64 = 0;
+  while k < n and k < chips.len
+    decreases n - k
+  {
+    if same_name(t, chips[k].from, chips[k].to, from, to) { return k; }
+    k += 1;
+  }
+  return NONE;
+}
+
+// The net with this name. When there is none it is made, and when there is no room for it the answer is NONE.
+fn net_for(t: [u8], mut nets: [Net], mut size: [u64; 12], from: u64, to: u64) -> (r: u64)
+  requires fits(size) and nets.len == MAX_NETS
+  ensures fits(size) and (r < size[NETS] or r == NONE)
+  ensures size[PINS] == old(size)[PINS]
+{
+  let found = find_net(t, nets, size[NETS], from, to);
+  if found != NONE { return found; }
+  if size[NETS] >= MAX_NETS { return NONE; }
+  let r = size[NETS];
+  nets[r] = Net { from: from, to: to, hard_high: -1, hard_low: -1, high: -1, drive: -1, own: 0, load: 0, amp: 0, source: NONE, ground: false };
+  size[NETS] = r + 1;
+  return r;
+}
+
+// The heat that a resistor of this size stands, in microwatts, or 0 when this is no size.
+fn size_heat(t: [u8], from: u64, to: u64) -> (r: i64)
+  ensures 0 <= r and r <= 1_000_000
+{
+  if says(t, from, to, "0201") { return 50_000; }
+  if says(t, from, to, "0402") { return 62_000; }
+  if says(t, from, to, "0603") { return 100_000; }
+  if says(t, from, to, "0805") { return 125_000; }
+  if says(t, from, to, "1206") { return 250_000; }
+  if says(t, from, to, "1210") { return 500_000; }
+  if says(t, from, to, "2512") { return 1_000_000; }
+  return 0;
+}
+
+// The forward voltage of an LED of this colour, in millivolts: a usual one. Or -1.
+fn colour_voltage(t: [u8], from: u64, to: u64) -> (r: i64)
+  ensures -1 <= r and r <= 5_000
+{
+  if says(t, from, to, "red") { return 2_000; }
+  if says(t, from, to, "yellow") { return 2_000; }
+  if says(t, from, to, "green") { return 2_200; }
+  if says(t, from, to, "blue") { return 3_000; }
+  if says(t, from, to, "white") { return 3_000; }
+  return -1;
+}
+
+fn kind_of(t: [u8], from: u64, to: u64) -> (r: u64)
+{
+  if says(t, from, to, "resistor") { return RESISTOR; }
+  if says(t, from, to, "capacitor") { return CAPACITOR; }
+  if says(t, from, to, "led") { return LED; }
+  if says(t, from, to, "header") { return HEADER; }
+  if says(t, from, to, "button") { return BUTTON; }
+  return CHIP;
+}
+
+fn empty_pin(part: u64, from: u64, to: u64, role: u64) -> (r: Pin) = Pin { part: part, from: from, to: to, net: NONE, free: false, fed: false, role: role, low: 0, high: 0, amp: 0, domain: NONE, volt: -1, drive: -1, signal: 0, claim: 0, fixed: false, agrees: true, steady: false, battery: 0 };
+
+// A `part` line, behind the word `part`.
+fn read_part(t: [u8], at: u64, end: u64, line: u64, chips: [Chip], cpins: [ChipPin], mut parts: [Part], mut pins: [Pin], mut size: [u64; 12], mut issues: [Issue], count: u64) -> (r: u64)
+  requires fits(size) and count <= 100_000_000 and parts.len == MAX_PARTS and pins.len == MAX_PINS
+  ensures fits(size) and count <= r and r <= count + 1
+{
+  let name = next_word(t, at, end);
+  let type = next_word(t, name.to, end);
+  if type.from == type.to { return add_issue(mut issues, count, 3, line, NONE, 0, 0); }
+  if find_part(t, parts, size[PARTS], name.from, name.to) != NONE { return add_issue(mut issues, count, 4, line, NONE, name.from as i64, name.to as i64); }
+  let kind = kind_of(t, type.from, type.to);
+  let chip = find_chip(t, chips, size[CHIPS], type.from, type.to);
+  if chip == NONE and kind != HEADER { return add_issue(mut issues, count, 5, line, NONE, type.from as i64, type.to as i64); }
+  if size[PARTS] >= MAX_PARTS { return add_issue(mut issues, count, 15, line, NONE, 0, 0); }
+  let me = size[PARTS];
+  let first = size[PINS];
+  let mut value: i64 = -1;
+  let mut rating: i64 = 0;
+  let mut heat: i64 = 100_000;
+  let mut w = next_word(t, type.to, end);
+  let mut bad = w;
+  let mut wrong = false;
+  let mut exact = false;
+  let mut passes: u64 = 0;
+  while w.from < w.to and passes < 2_000
+    invariant bad.from <= t.len and bad.to <= t.len and w.from <= t.len and w.to <= t.len
+    invariant fits(size) and first <= size[PINS] and -1 <= value and value <= 1_000_000_000_000 and passes <= 2_000
+    decreases 2_000 - passes
+  {
+    if kind == HEADER {
+      if size[PINS] < MAX_PINS { pins[size[PINS]] = empty_pin(me, w.from, w.to, if says(t, w.from, w.to, "NC") { OPEN } else { OUTSIDE }); size[PINS] += 1; }
+      else { wrong = true; bad = w; }
+    } else if kind == RESISTOR or kind == CAPACITOR or kind == LED {
+      let warm = size_heat(t, w.from, w.to);
+      let volt = amount(t, w.from, w.to, VOLT);
+      if warm > 0 { heat = warm; }
+      else if (kind == RESISTOR or kind == CAPACITOR) and says(t, w.from, w.to, "exact") { exact = true; }
+      else if kind == CAPACITOR and volt > 0 { rating = volt; }
+      else {
+        let mut read: i64 = -1;
+        if kind == RESISTOR { read = amount(t, w.from, w.to, OHM); }
+        else if kind == CAPACITOR { read = amount(t, w.from, w.to, FARAD); }
+        else { read = colour_voltage(t, w.from, w.to); }
+        if read <= 0 or value > 0 { wrong = true; bad = w; } else { value = read; }
+      }
+    } else if kind == CHIP and size_heat(t, w.from, w.to) == 0 { wrong = true; bad = w; }
+    w = next_word(t, w.to, end);
+    passes += 1;
+  }
+  if wrong { return add_issue(mut issues, count, 6, line, kind, bad.from as i64, bad.to as i64); }
+  if value < 0 and (kind == RESISTOR or kind == CAPACITOR or kind == LED) { return add_issue(mut issues, count, 7, line, kind, name.from as i64, name.to as i64); }
+  if kind == CAPACITOR and rating == 0 { return add_issue(mut issues, count, 14, line, NONE, name.from as i64, name.to as i64); }
+  if kind != HEADER and chip < chips.len {
+    let mut k: u64 = 0;
+    while k < chips[chip].many and k < 1_100 and size[PINS] < MAX_PINS
+      invariant fits(size) and first <= size[PINS] and k <= 1_100
+      decreases 1_100 - k
+    {
+      let from = chips[chip].first;
+      if from < cpins.len and k < cpins.len - from {
+        let c = cpins[from + k];
+        let mut p = empty_pin(me, c.from, c.to, c.role);
+        p.low = c.low;
+        p.high = c.high;
+        p.amp = c.amp;
+        p.signal = c.signal;
+        p.steady = c.steady;
+        p.battery = c.battery;
+        if c.domain != NONE and c.domain < 1_100 { p.domain = first + c.domain; }
+        pins[size[PINS]] = p;
+        size[PINS] += 1;
+      }
+      k += 1;
+    }
+    if size[PINS] >= MAX_PINS { return add_issue(mut issues, count, 15, line, NONE, 0, 0); }
+  }
+  parts[me] = Part { from: name.from, to: name.to, kind: kind, value: value, rating: rating, heat: heat, first: first, many: size[PINS] - first, chip: chip, line: line, exact: exact, time: 0 };
+  size[PARTS] = me + 1;
+  return count;
+}
+
+// Puts every pin that is meant by a word such as U1.GND in this net, or marks it as not connected when net is NONE. A name that more pins
+// have means all of them, and a pin number means one.
+fn read_pin(t: [u8], from: u64, to: u64, line: u64, net: u64, chips: [Chip], cpins: [ChipPin], parts: [Part], mut pins: [Pin], size: [u64; 12], mut issues: [Issue], count: u64) -> (r: u64)
+  requires count <= 100_000_000 and from <= to and to <= t.len
+  ensures count <= r and r <= count + 1
+{
+  let dot = find_byte(t, from, to, 46);
+  if dot >= to { return add_issue(mut issues, count, 8, line, NONE, from as i64, to as i64); }
+  let part = find_part(t, parts, size[PARTS], from, dot);
+  if part >= parts.len { return add_issue(mut issues, count, 9, line, NONE, from as i64, dot as i64); }
+  let p = parts[part];
+  let mut found = false;
+  let mut taken = false;
+  let mut k: u64 = 0;
+  while k < p.many and k < 3_000
+    invariant k <= 3_000
+    decreases 3_000 - k
+  {
+    if p.first < pins.len and k < pins.len - p.first {
+      let i = p.first + k;
+      let mut mine = same_name(t, pins[i].from, pins[i].to, dot + 1, to);
+      if not mine and p.chip < chips.len {
+        let base = chips[p.chip].first;
+        if base < cpins.len and k < cpins.len - base { mine = same_name(t, cpins[base + k].number, cpins[base + k].number_to, dot + 1, to); }
+      }
+      if mine {
+        found = true;
+        if net == NONE { pins[i].free = true; }
+        else if pins[i].net != NONE and pins[i].net != net { taken = true; }
+        else { pins[i].net = net; }
+      }
+    }
+    k += 1;
+  }
+  if not found { return add_issue(mut issues, count, 10, line, part, from as i64, to as i64); }
+  if taken { return add_issue(mut issues, count, 11, line, part, from as i64, to as i64); }
+  return count;
+}
+
+// All pins in the rest of a `net` or `nc` line.
+fn read_pins(t: [u8], at: u64, end: u64, line: u64, net: u64, chips: [Chip], cpins: [ChipPin], parts: [Part], mut pins: [Pin], size: [u64; 12], mut issues: [Issue], count: u64) -> (r: u64)
+  requires count <= 90_000_000
+  ensures count <= r and r <= count + 3_000
+{
+  let mut c = count;
+  let mut w = next_word(t, at, end);
+  let mut passes: u64 = 0;
+  while w.from < w.to and passes < 3_000
+    invariant w.from <= w.to and w.to <= t.len and passes <= 3_000 and count <= c and c <= count + passes
+    decreases 3_000 - passes
+  {
+    c = read_pin(t, w.from, w.to, line, net, chips, cpins, parts, mut pins, size, mut issues, c);
+    w = next_word(t, w.to, end);
+    passes += 1;
+  }
+  return c;
+}
+
+// `board 30x20mm layers=2`: the width and height in millimetres, and how many layers.
+fn read_board(t: [u8], at: u64, end: u64, line: u64, mut size: [u64; 12], mut issues: [Issue], count: u64) -> (r: u64)
+  requires fits(size) and count <= 100_000_000
+  ensures fits(size) and count <= r and r <= count + 1
+{
+  let w = next_word(t, at, end);
+  let l = next_word(t, w.to, end);
+  let x = find_byte(t, w.from, w.to, 120);
+  if x >= w.to or w.to - x < 3 { return add_issue(mut issues, count, 13, line, NONE, 0, 0); }
+  if not says(t, w.to - 2, w.to, "mm") { return add_issue(mut issues, count, 13, line, NONE, 0, 0); }
+  // No unit stands behind these numbers, and ohms are the kind that can be without one: 30 is read as 30_000.
+  let width = amount(t, w.from, x, OHM);
+  let height = amount(t, x + 1, w.to - 2, OHM);
+  if width < 1_000 or height < 1_000 or width > 1_000_000 or height > 1_000_000 { return add_issue(mut issues, count, 13, line, NONE, 0, 0); }
+  if l.from < l.to and not says(t, l.from, l.to, "layers=2") { return add_issue(mut issues, count, 13, line, NONE, 0, 0); }
+  size[BOARD_WIDTH] = width as u64;
+  size[BOARD_HEIGHT] = height as u64;
+  size[LAYERS] = 2;
+  return count;
+}
+
+// `supply VCC 3.3V 500mA`: this net is fed from outside. It becomes a part with one pin that is a source.
+fn read_supply(t: [u8], at: u64, end: u64, line: u64, mut parts: [Part], mut nets: [Net], mut pins: [Pin], mut size: [u64; 12], mut issues: [Issue], count: u64) -> (r: u64)
+  requires fits(size) and count <= 100_000_000 and parts.len == MAX_PARTS and pins.len == MAX_PINS and nets.len == MAX_NETS
+  ensures fits(size) and count <= r and r <= count + 1
+{
+  let name = next_word(t, at, end);
+  let v = next_word(t, name.to, end);
+  let a = next_word(t, v.to, end);
+  let volt = amount(t, v.from, v.to, VOLT);
+  let amp = amount(t, a.from, a.to, AMP);
+  if volt <= 0 or volt > 60_000 or amp <= 0 { return add_issue(mut issues, count, 12, line, NONE, 0, 0); }
+  let net = net_for(t, mut nets, mut size, name.from, name.to);
+  if net == NONE or size[PARTS] >= MAX_PARTS or size[PINS] >= MAX_PINS { return add_issue(mut issues, count, 15, line, NONE, 0, 0); }
+  let mut p = empty_pin(size[PARTS], name.from, name.to, SOURCE);
+  p.net = net;
+  p.low = volt;
+  p.high = volt;
+  p.amp = amp;
+  p.battery = FROM_OUTSIDE;
+  pins[size[PINS]] = p;
+  parts[size[PARTS]] = Part { from: name.from, to: name.to, kind: FEED, value: volt, rating: 0, heat: 0, first: size[PINS], many: 1, chip: NONE, line: line, exact: false, time: 0 };
+  size[PINS] += 1;
+  size[PARTS] += 1;
+  return count;
+}
+
+// The lines that have to be known before nets can be read: everything but `net`, `nc` and `time`.
+fn read_first(t: [u8], from: u64, end: u64, line: u64, chips: [Chip], cpins: [ChipPin], mut parts: [Part], mut nets: [Net], mut pins: [Pin], mut size: [u64; 12], mut issues: [Issue], count: u64) -> (r: u64)
+  requires fits(size) and count <= 90_000_000 and parts.len == MAX_PARTS and pins.len == MAX_PINS and nets.len == MAX_NETS
+  ensures fits(size) and count <= r and r <= count + 1
+{
+  let w = next_word(t, from, end);
+  if w.from == w.to or t[w.from] == 35 { return count; }
+  if says(t, w.from, w.to, "part") { return read_part(t, w.to, end, line, chips, cpins, mut parts, mut pins, mut size, mut issues, count); }
+  if says(t, w.from, w.to, "board") { return read_board(t, w.to, end, line, mut size, mut issues, count); }
+  if says(t, w.from, w.to, "supply") { return read_supply(t, w.to, end, line, mut parts, mut nets, mut pins, mut size, mut issues, count); }
+  if says(t, w.from, w.to, "ground") {
+    let name = next_word(t, w.to, end);
+    if name.from == name.to or size[GROUND_NET] != NONE { return add_issue(mut issues, count, 16, line, NONE, 0, 0); }
+    let net = net_for(t, mut nets, mut size, name.from, name.to);
+    size[GROUND_NET] = net;
+    return count;
+  }
+  if says(t, w.from, w.to, "net") or says(t, w.from, w.to, "nc") or says(t, w.from, w.to, "time") { return count; }
+  return add_issue(mut issues, count, 2, line, NONE, w.from as i64, w.to as i64);
+}
+
+// `time U1 1s`: how long the chip has to take.
+fn read_time(t: [u8], at: u64, end: u64, line: u64, mut parts: [Part], size: [u64; 12], mut issues: [Issue], count: u64) -> (r: u64)
+  requires count <= 100_000_000
+  ensures count <= r and r <= count + 1
+{
+  let name = next_word(t, at, end);
+  let a = next_word(t, name.to, end);
+  let time = amount(t, a.from, a.to, SECOND);
+  let part = find_part(t, parts, size[PARTS], name.from, name.to);
+  if part >= parts.len or time <= 0 or time > 1_000_000_000 { return add_issue(mut issues, count, 18, line, NONE, 0, 0); }
+  parts[part].time = time;
+  return count;
+}
+
+// The `net`, `nc` and `time` lines.
+fn read_second(t: [u8], from: u64, end: u64, line: u64, chips: [Chip], cpins: [ChipPin], mut parts: [Part], mut nets: [Net], mut pins: [Pin], mut size: [u64; 12], mut issues: [Issue], count: u64) -> (r: u64)
+  requires fits(size) and count <= 90_000_000 and nets.len == MAX_NETS
+  ensures fits(size) and count <= r and r <= count + 3_000
+{
+  let w = next_word(t, from, end);
+  if says(t, w.from, w.to, "nc") { return read_pins(t, w.to, end, line, NONE, chips, cpins, parts, mut pins, size, mut issues, count); }
+  if says(t, w.from, w.to, "time") { return read_time(t, w.to, end, line, mut parts, size, mut issues, count); }
+  if not says(t, w.from, w.to, "net") { return count; }
+  let name = next_word(t, w.to, end);
+  if name.from == name.to { return add_issue(mut issues, count, 17, line, NONE, 0, 0); }
+  let net = net_for(t, mut nets, mut size, name.from, name.to);
+  if net == NONE { return add_issue(mut issues, count, 15, line, NONE, 0, 0); }
+  return read_pins(t, name.to, end, line, net, chips, cpins, parts, mut pins, size, mut issues, count);
+}
+
+// Reads the design in t[start..end], twice: nets can name parts that stand below them.
+fn read_design(t: [u8], start: u64, end: u64, chips: [Chip], cpins: [ChipPin], mut parts: [Part], mut nets: [Net], mut pins: [Pin], mut size: [u64; 12], mut issues: [Issue], count: u64) -> (r: u64)
+  requires fits(size) and start <= end and end <= t.len and count <= 1_000_000 and parts.len == MAX_PARTS and pins.len == MAX_PINS and nets.len == MAX_NETS
+  ensures fits(size) and count <= r and r <= 80_000_000
+{
+  let mut c = count;
+  let mut pass: u64 = 0;
+  while pass < 2
+    invariant pass <= 2 and fits(size) and count <= c and c <= count + 33_000_000 * pass
+    decreases 2 - pass
+  {
+    let base = c;
+    let mut at = start;
+    let mut line: u64 = 1;
+    while at < end and line <= 10_000
+      invariant start <= at and at <= end and 1 <= line and line <= 10_001 and fits(size) and base <= c and c <= base + 3_000 * line
+      decreases end - at
+    {
+      let stop = find_byte(t, at, end, 10);
+      if pass == 0 { c = read_first(t, at, stop, line, chips, cpins, mut parts, mut nets, mut pins, mut size, mut issues, c); }
+      else { c = read_second(t, at, stop, line, chips, cpins, mut parts, mut nets, mut pins, mut size, mut issues, c); }
+      line += 1;
+      if stop < end { at = stop + 1; } else { at = end; }
+    }
+    pass += 1;
+  }
+  if size[LAYERS] == 0 and c < 79_000_000 { c = add_issue(mut issues, c, 13, 1, NONE, 0, 0); }
+  if size[GROUND_NET] == NONE and c < 79_000_000 { c = add_issue(mut issues, c, 16, 1, NONE, 0, 0); }
+  return c;
+}

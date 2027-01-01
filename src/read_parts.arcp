@@ -1,0 +1,254 @@
+// Reads the parts library: `chip`, `pin`, `signal`, `need`, `when` and `be` lines. docs/parts.md says what they look like.
+use "library/text.arcp";
+use "words.arcp";
+use "table.arcp";
+use "names.arcp";
+
+// The place of the pin with this name in the chip that begins at `first`, counted from there, or NONE.
+fn chip_pin_named(t: [u8], cpins: [ChipPin], first: u64, end: u64, from: u64, to: u64) -> (r: u64)
+{
+  let mut k = first;
+  while k < end and k < cpins.len
+    invariant first <= k
+    decreases end - k
+  {
+    if same_name(t, cpins[k].from, cpins[k].to, from, to) { return k - first; }
+    k += 1;
+  }
+  return NONE;
+}
+
+fn role_of(t: [u8], from: u64, to: u64) -> (r: u64)
+{
+  if says(t, from, to, "ground") { return GROUND; }
+  if says(t, from, to, "power") { return POWER; }
+  if says(t, from, to, "source") { return SOURCE; }
+  if says(t, from, to, "out") { return OUT; }
+  if says(t, from, to, "io") { return IO; }
+  if says(t, from, to, "in") { return IN; }
+  if says(t, from, to, "drain") { return DRAIN; }
+  if says(t, from, to, "passive") { return PASSIVE; }
+  if says(t, from, to, "open") { return OPEN; }
+  if says(t, from, to, "leave") { return LEAVE; }
+  return NONE;
+}
+
+// Reads one line of the library. An issue here means that the library is wrong, not the design.
+fn read_part_line(t: [u8], from: u64, end: u64, line: u64, mut chips: [Chip], mut cpins: [ChipPin], mut needs: [Need], mut size: [u64; 12], mut issues: [Issue], count: u64) -> (r: u64)
+  requires fits(size) and count <= 100_000_000
+  requires chips.len == MAX_CHIPS and cpins.len == MAX_CHIP_PINS and needs.len == MAX_NEEDS
+  ensures fits(size) and count <= r and r <= count + 1
+{
+  let w = next_word(t, from, end);
+  if w.from == w.to or t[w.from] == 35 { return count; }
+  let a = next_word(t, w.to, end);
+  let b = next_word(t, a.to, end);
+  let c = next_word(t, b.to, end);
+  let d = next_word(t, c.to, end);
+  let e = next_word(t, d.to, end);
+  let f = next_word(t, e.to, end);
+  if says(t, w.from, w.to, "chip") {
+    if a.from == a.to or size[CHIPS] >= MAX_CHIPS { return add_issue(mut issues, count, 1, line, NONE, 0, 0); }
+    chips[size[CHIPS]] = Chip { from: a.from, to: a.to, first: size[CHIP_PINS], many: 0, first_need: size[NEEDS], many_needs: 0, way: 0, at: 0, with: 0 };
+    size[CHIPS] += 1;
+    return count;
+  }
+  if size[CHIPS] == 0 { return add_issue(mut issues, count, 1, line, NONE, 0, 0); }
+  let chip = size[CHIPS] - 1;
+  let first = chips[chip].first;
+  if says(t, w.from, w.to, "when") {
+    let way = if says(t, b.from, b.to, "grounded") { GROUNDED } else if says(t, b.from, b.to, "moves") { MOVES } else if says(t, b.from, b.to, "joined") { JOINED } else { 0 };
+    let at = chip_pin_named(t, cpins, first, size[CHIP_PINS], a.from, a.to);
+    let with = if way == JOINED { chip_pin_named(t, cpins, first, size[CHIP_PINS], c.from, c.to) } else { 0 };
+    // What the first way says, not the one before this.
+    let mut base = chip;
+    while base > 0 and base < chips.len and chips[base].way != 0
+      invariant base <= chip
+      decreases base
+    {
+      base -= 1;
+    }
+    let from_pin = chips[base].first;
+    let many = chips[base].many;
+    if way == 0 or at >= many or with >= many or size[CHIPS] >= MAX_CHIPS or size[CHIP_PINS] >= MAX_CHIP_PINS or many > MAX_CHIP_PINS - size[CHIP_PINS] or from_pin > size[CHIP_PINS] { return add_issue(mut issues, count, 1, line, NONE, 0, 0); }
+    let start = size[CHIP_PINS];
+    let mut k: u64 = 0;
+    while k < many and from_pin < cpins.len and k < cpins.len - from_pin
+      invariant k <= many and start + many <= cpins.len
+      decreases many - k
+    {
+      let mut same = cpins[from_pin + k];
+      same.signal = 0;
+      cpins[start + k] = same;
+      k += 1;
+    }
+    size[CHIP_PINS] = start + many;
+    chips[size[CHIPS]] = Chip { from: chips[chip].from, to: chips[chip].to, first: start, many: many, first_need: size[NEEDS], many_needs: 0, way: way, at: at, with: with };
+    size[CHIPS] += 1;
+    return count;
+  }
+  if says(t, w.from, w.to, "pin") or says(t, w.from, w.to, "be") {
+    let role = role_of(t, c.from, c.to);
+    if role == NONE or size[CHIP_PINS] >= MAX_CHIP_PINS or chips[chip].many > 1_000 { return add_issue(mut issues, count, 1, line, NONE, 0, 0); }
+    let mut low: i64 = 0;
+    let mut high: i64 = 0;
+    let mut amp: i64 = 0;
+    let mut domain: u64 = NONE;
+    let mut steady = false;
+    let mut battery: u64 = 0;
+    if role == POWER {
+      low = amount(t, d.from, d.to, VOLT);
+      high = amount(t, e.from, e.to, VOLT);
+      amp = amount(t, f.from, f.to, AMP);
+    } else if role == SOURCE {
+      low = amount(t, d.from, d.to, VOLT);
+      high = low;
+      amp = amount(t, e.from, e.to, AMP);
+      if says(t, f.from, f.to, "charger") { battery = CHARGER; }
+    } else if role == DRAIN {
+      high = amount(t, d.from, d.to, VOLT);
+    } else if role == OPEN {
+      // An output that may stay unconnected.
+      if d.from < d.to {
+        domain = chip_pin_named(t, cpins, first, size[CHIP_PINS], d.from, d.to);
+        steady = says(t, e.from, e.to, "always");
+        if domain == NONE or not steady { return add_issue(mut issues, count, 1, line, NONE, 0, 0); }
+      }
+    } else if role == OUT or role == IO or role == IN {
+      if says(t, d.from, d.to, "any") { high = amount(t, e.from, e.to, VOLT); low = amount(t, f.from, f.to, VOLT); }
+      else {
+        domain = chip_pin_named(t, cpins, first, size[CHIP_PINS], d.from, d.to);
+        if domain == NONE { return add_issue(mut issues, count, 1, line, NONE, 0, 0); }
+        steady = role == OUT and says(t, e.from, e.to, "always");
+        if e.from < e.to and not steady and not says(t, e.from, e.to, "auto") { high = amount(t, e.from, e.to, VOLT); }
+        if f.from < f.to {
+          let share = amount(t, f.from, f.to, PERCENT);
+          low = if share > 0 and share <= 100 { SHARE + share } else { amount(t, f.from, f.to, VOLT) };
+        }
+      }
+    }
+    if low < 0 or high < 0 or amp < 0 { return add_issue(mut issues, count, 1, line, NONE, 0, 0); }
+    let read = ChipPin { number: a.from, number_to: a.to, from: b.from, to: b.to, role: role, low: low, high: high, amp: amp, domain: domain, signal: 0, steady: steady, battery: battery };
+    if says(t, w.from, w.to, "be") {
+      // Another role for this pin, in this way to use the chip.
+      let old = chip_pin_named(t, cpins, first, size[CHIP_PINS], b.from, b.to);
+      if chips[chip].way == 0 or old >= 10_000 or first >= 10_000 or first + old >= cpins.len { return add_issue(mut issues, count, 1, line, NONE, 0, 0); }
+      cpins[first + old] = read;
+      return count;
+    }
+    cpins[size[CHIP_PINS]] = read;
+    size[CHIP_PINS] += 1;
+    chips[chip].many += 1;
+    return count;
+  }
+  if says(t, w.from, w.to, "signal") {
+    let signal = signal_of(t, a.from, a.to);
+    let pin = chip_pin_named(t, cpins, first, size[CHIP_PINS], b.from, b.to);
+    if signal == 0 or pin >= 10_000 or first >= 10_000 or first + pin >= cpins.len { return add_issue(mut issues, count, 1, line, NONE, 0, 0); }
+    cpins[first + pin].signal = signal;
+    return count;
+  }
+  if says(t, w.from, w.to, "need") or says(t, w.from, w.to, "prefer") {
+    let mut kind: u64 = 0;
+    let mut low: i64 = -1;
+    let mut high: i64 = -1;
+    let mut full: i64 = 0;
+    let one = chip_pin_named(t, cpins, first, size[CHIP_PINS], b.from, b.to);
+    let mut two: u64 = NONE;
+    if says(t, a.from, a.to, "capacitor") { 
+      kind = NEED_CAPACITOR;
+      low = amount(t, c.from, c.to, FARAD);
+      high = amount(t, d.from, d.to, FARAD);
+      if e.from < e.to { two = chip_pin_named(t, cpins, first, size[CHIP_PINS], e.from, e.to); if two == NONE { kind = 0; } }
+    }
+    else if says(t, a.from, a.to, "pull_up") { kind = NEED_PULL_UP; low = amount(t, c.from, c.to, OHM); high = amount(t, d.from, d.to, OHM); }
+    else if says(t, a.from, a.to, "pull_down") { kind = NEED_PULL_DOWN; low = amount(t, c.from, c.to, OHM); high = amount(t, d.from, d.to, OHM); }
+    else if says(t, a.from, a.to, "regulator") {
+      kind = NEED_REGULATOR;
+      two = chip_pin_named(t, cpins, first, size[CHIP_PINS], c.from, c.to);
+      low = amount(t, d.from, d.to, VOLT);
+      high = amount(t, e.from, e.to, WATT);
+      if f.from < f.to { full = amount(t, f.from, f.to, AMP); if full <= 0 { low = -1; } }
+      if two == NONE { kind = 0; }
+    } else if says(t, a.from, a.to, "partner") { kind = NEED_PARTNER; low = 0; high = 0; }
+    else if says(t, a.from, a.to, "alone") { kind = NEED_ALONE; high = 0; low = if says(t, c.from, c.to, "supply") { 1 } else { 0 }; }
+    else if says(t, a.from, a.to, "block") {
+      kind = NEED_BLOCK;
+      two = chip_pin_named(t, cpins, first, size[CHIP_PINS], c.from, c.to);
+      low = 0;
+      high = 0;
+      if two == NONE { kind = 0; }
+    } else if says(t, a.from, a.to, "weak") { kind = NEED_WEAK; low = 0; high = amount(t, c.from, c.to, AMP);
+    } else if says(t, a.from, a.to, "end") {
+      kind = NEED_END;
+      two = chip_pin_named(t, cpins, first, size[CHIP_PINS], c.from, c.to);
+      low = amount(t, d.from, d.to, OHM);
+      high = amount(t, e.from, e.to, OHM);
+      if two == NONE { kind = 0; }
+    } else if says(t, a.from, a.to, "average") { kind = NEED_AVERAGE; low = amount(t, c.from, c.to, AMP); high = 0;
+    } else if says(t, a.from, a.to, "switch") or says(t, a.from, a.to, "shunt") or says(t, a.from, a.to, "read") or says(t, a.from, a.to, "same") {
+      kind = if says(t, a.from, a.to, "switch") { NEED_SWITCH } else if says(t, a.from, a.to, "shunt") { NEED_SHUNT } else if says(t, a.from, a.to, "same") { NEED_SAME } else { NEED_READ };
+      two = chip_pin_named(t, cpins, first, size[CHIP_PINS], c.from, c.to);
+      low = 0;
+      high = 0;
+      if two == NONE { kind = 0; }
+    } else if says(t, a.from, a.to, "move") or says(t, a.from, a.to, "rest") or says(t, a.from, a.to, "about") or says(t, a.from, a.to, "low") {
+      kind = if says(t, a.from, a.to, "low") { NEED_LOW } else if says(t, a.from, a.to, "move") { NEED_MOVE } else if says(t, a.from, a.to, "rest") { NEED_REST } else { NEED_ABOUT };
+      low = 0;
+      high = 0;
+      if c.from < c.to { two = chip_pin_named(t, cpins, first, size[CHIP_PINS], c.from, c.to); if two == NONE { kind = 0; } }
+    }
+    else if says(t, a.from, a.to, "gate") {
+      kind = NEED_GATE;
+      two = chip_pin_named(t, cpins, first, size[CHIP_PINS], c.from, c.to);
+      low = amount(t, d.from, d.to, VOLT);
+      high = amount(t, e.from, e.to, VOLT);
+      if two == NONE { kind = 0; }
+    } else if says(t, a.from, a.to, "feed") or says(t, a.from, a.to, "joined") or says(t, a.from, a.to, "apart") {
+      kind = if says(t, a.from, a.to, "feed") { NEED_FEED } else if says(t, a.from, a.to, "joined") { NEED_JOINED } else { NEED_APART };
+      two = chip_pin_named(t, cpins, first, size[CHIP_PINS], c.from, c.to);
+      low = amount(t, d.from, d.to, VOLT);
+      high = if kind == NEED_FEED { amount(t, e.from, e.to, AMP) } else { amount(t, e.from, e.to, VOLT) };
+      if two == NONE { kind = 0; }
+    } else if says(t, a.from, a.to, "time") {
+      kind = NEED_TIME;
+      two = chip_pin_named(t, cpins, first, size[CHIP_PINS], c.from, c.to);
+      low = 0;
+      high = 0;
+      if two == NONE { kind = 0; }
+    } else if says(t, a.from, a.to, "current") {
+      kind = NEED_CURRENT;
+      two = chip_pin_named(t, cpins, first, size[CHIP_PINS], c.from, c.to);
+      low = amount(t, d.from, d.to, VOLT);
+      high = 0;
+      if two == NONE { kind = 0; }
+    }
+    if kind == 0 or one == NONE or low < 0 or high < 0 or size[NEEDS] >= MAX_NEEDS or chips[chip].many_needs > 100 { return add_issue(mut issues, count, 1, line, NONE, 0, 0); }
+    needs[size[NEEDS]] = Need { kind: kind, a: one, b: two, low: low, high: high, full: full, soft: says(t, w.from, w.to, "prefer") };
+    size[NEEDS] += 1;
+    chips[chip].many_needs += 1;
+    return count;
+  }
+  return add_issue(mut issues, count, 1, line, NONE, 0, 0);
+}
+
+// Reads the whole library, t[0..end].
+fn read_library(t: [u8], end: u64, mut chips: [Chip], mut cpins: [ChipPin], mut needs: [Need], mut size: [u64; 12], mut issues: [Issue]) -> (r: u64)
+  requires fits(size) and end <= t.len and end <= 50_000_000
+  requires chips.len == MAX_CHIPS and cpins.len == MAX_CHIP_PINS and needs.len == MAX_NEEDS
+  ensures fits(size) and r <= end
+{
+  let mut at: u64 = 0;
+  let mut line: u64 = 1;
+  let mut count: u64 = 0;
+  while at < end
+    invariant at <= end and count <= at and line <= at + 1 and fits(size)
+    decreases end - at
+  {
+    let stop = find_byte(t, at, end, 10);
+    count = read_part_line(t, at, stop, line, mut chips, mut cpins, mut needs, mut size, mut issues, count);
+    line += 1;
+    if stop < end { at = stop + 1; } else { at = end; }
+  }
+  return count;
+}

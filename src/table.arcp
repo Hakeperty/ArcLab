@@ -1,0 +1,158 @@
+// The tables of a design, and the list of what is wrong with it. Voltages are in millivolts, currents in microamperes,
+// resistors in milliohms, capacitors in picofarads and heat in microwatts.
+
+const NONE = 999_999;
+
+const SHARE = 1_000_000_000_000_000;
+
+// The signal of an address pin, which may also be tied to SDA or SCL.
+const ANY_SIGNAL = 8;
+
+const CHARGER = 1;
+const FROM_OUTSIDE = 2;
+
+// What a pin is for.
+const PASSIVE = 0;
+const GROUND = 1;
+const POWER = 2;
+const SOURCE = 3;
+const OUT = 4;
+const IO = 5;
+const IN = 6;
+const DRAIN = 7;
+const OUTSIDE = 8;
+const OPEN = 9;
+const LEAVE = 10;
+
+// `fed` says that its net has a power source. `net` is NONE when the pin is in no net, `volt` is -1 when nothing is known about the voltage of its net.
+// Power pins work from `low` to `high`. For logic pins `high` is the most that the pin survives and `low` what it needs to read a 1.
+// A `low` above SHARE is a share of the supply in hundredths, until the voltages are known.
+// `signal` is what the pin is made for, `claim` what the name of its net asks it to be, and `fixed` says that it can be nothing else.
+// `steady` says that an output drives its net whenever its chip has power, so that nothing else has to hold the net.
+// `battery` is CHARGER at the output of a charger, which may share its net with the battery, and FROM_OUTSIDE at a `supply` line.
+// `agrees` says for a connector pin that it bears the name of its net.
+struct Pin { part: u64, from: u64, to: u64, net: u64, free: bool, fed: bool, role: u64, low: i64, high: i64, amp: i64, domain: u64, volt: i64, drive: i64, signal: u64, claim: u64, fixed: bool, agrees: bool, steady: bool, battery: u64 }
+
+struct Issue { code: u64, a: u64, b: u64, x: i64, y: i64 }
+
+// Counts every issue, and keeps those for which there is room.
+fn add_issue(mut issues: [Issue], count: u64, code: u64, a: u64, b: u64, x: i64, y: i64) -> (r: u64)
+  requires count < 1_000_000_000_000
+  ensures r == count + 1
+{
+  if count < issues.len { issues[count] = Issue { code: code, a: a, b: b, x: x, y: y }; }
+  return count + 1;
+}
+
+// A quantity that has to stay from `low` to `high`, and the code of the issue when it does not. `a` and `b` say what it is about.
+// `soft` says that the rule is a habit of good boards and no limit of a datasheet. Outside it there is a warning, and the board still passes.
+struct Limit { code: u64, a: u64, b: u64, have: i64, low: i64, high: i64, soft: bool }
+
+// With false here every rule rejects the board, as it was before there were warnings.
+const TWO_LEVELS = true;
+
+// Kinds of parts.
+const RESISTOR = 1;
+const CAPACITOR = 2;
+const LED = 3;
+const HEADER = 4;
+const CHIP = 5;
+const BUTTON = 6;
+const FEED = 7;
+
+// `value` is milliohms, picofarads or, for an LED, its forward voltage. `rating` is the voltage that a capacitor stands and `heat` what a
+// resistor can take. The pins of a part stand behind each other, from `first` on.
+// `exact` says that an unusual resistor is meant, and `time` is what a `time` line gives a chip, in microseconds, or 0.
+struct Part { from: u64, to: u64, kind: u64, value: i64, rating: i64, heat: i64, first: u64, many: u64, chip: u64, line: u64, exact: bool, time: i64 }
+
+// `hard_high` and `hard_low` are the voltages that a source, a ground or an output gives the net, or -1. `high` also counts what resistors
+// pull it to. `drive` is the lowest voltage that a 1 has on it: -1 when nothing drives it and -2 when that is not known.
+struct Net { from: u64, to: u64, hard_high: i64, hard_low: i64, high: i64, drive: i64, own: i64, load: i64, amp: i64, source: u64, ground: bool }
+
+// What the parts library says. `domain` is the place of the power pin among the pins of the chip.
+// A chip that can be used in more ways stands there more than once. `way` says when a later one counts: GROUNDED, when its pin `at` is at
+// ground, MOVES, when something drives that pin, or JOINED, when it shares a net with the pin `with`.
+struct Chip { from: u64, to: u64, first: u64, many: u64, first_need: u64, many_needs: u64, way: u64, at: u64, with: u64 }
+struct ChipPin { number: u64, number_to: u64, from: u64, to: u64, role: u64, low: i64, high: i64, amp: i64, domain: u64, signal: u64, steady: bool, battery: u64 }
+const GROUNDED = 1;
+const MOVES = 2;
+const JOINED = 3;
+
+// What a chip needs around it: a capacitor or a resistor from pin a to ground, or a resistor from pin a to a supply. For a regulator, a is its
+// input, b its output, low the voltage it needs more than it gives, and high the heat it can take. Some
+// chips take a current that a resistor sets: low divided by the resistor from pin a to ground, at the power pin b. A partner is
+// another chip, connector or button in the same net: a bus pin alone does nothing.
+// A pin that is alone shares its net with no signal, and with no supply either unless low is 1. The time is set by the resistors and the
+// capacitor at the pins a, which discharges, and b, which measures. A diode blocks from pin a to pin b. A capacitor may also go to pin b.
+// A diode or a switch feeds pin a from pin b: low is the voltage that is lost on the way and high the most current. In the table of wants it
+// becomes FEEDING when it really does so. A pin a that is joined to pin b needs a voltage from low to high there, and so does one apart from it.
+const NEED_CAPACITOR = 1;
+const NEED_PULL_UP = 2;
+const NEED_PULL_DOWN = 3;
+const NEED_REGULATOR = 4;
+const NEED_CURRENT = 5;
+const NEED_PARTNER = 6;
+const NEED_ALONE = 7;
+const NEED_TIME = 8;
+const NEED_BLOCK = 9;
+const NEED_FEED = 10;
+const NEED_FEEDING = 11;
+const NEED_JOINED = 12;
+const NEED_APART = 13;
+// The gate a of a P-channel MOSFET: when it is on, a is from low to high under its source b.
+const NEED_GATE = 14;
+// A transistor that switches: the drain a and the source b, with the one input of the part as its gate.
+const NEED_SWITCH = 15;
+// A resistor lies between the pins a and b, which measure the voltage across it.
+const NEED_SHUNT = 16;
+// The pin a measures a voltage of its own, up to that of the supply pin b.
+const NEED_READ = 17;
+// The input a has to change for the chip to do anything.
+const NEED_MOVE = 18;
+// The pins a and b are in one net.
+const NEED_SAME = 19;
+// The input a may stay unconnected, because the chip holds it itself.
+const NEED_REST = 20;
+// The power pin a takes its full current only in bursts, and `low` on average, which is what heats a regulator.
+const NEED_AVERAGE = 21;
+// Other parts set the time at the pin a, so it is only worked out roughly.
+const NEED_ABOUT = 22;
+// The output a gives at most `high` when it is high, too little for a light.
+const NEED_WEAK = 23;
+// A resistor straight between a and b ends a bus, so its value is from `low` to `high`.
+const NEED_END = 24;
+// The output a is low while its chip works, so a light from it to ground is dark then.
+const NEED_LOW = 25;
+// `full` is the current at which a regulator needs all of `low`, or 0 when it always does.
+// `soft` is true for a line that begins with `prefer`.
+struct Need { kind: u64, a: u64, b: u64, low: i64, high: i64, full: i64, soft: bool }
+
+// The same for a chip that is on the board, with the nets that its pins are in.
+struct Want { kind: u64, part: u64, pin: u64, net: u64, to: u64, low: i64, high: i64, full: i64, soft: bool }
+
+const MAX_TEXT = 300_000;
+const MAX_PARTS = 400;
+const MAX_NETS = 400;
+const MAX_PINS = 3_000;
+const MAX_CHIPS = 200;
+const MAX_CHIP_PINS = 5_000;
+const MAX_NEEDS = 1_000;
+const MAX_WANTS = 1_000;
+const MAX_LIMITS = 8_000;
+const MAX_ISSUES = 200;
+
+// How much of each table is in use: one array, because a function gives back only one number.
+const PARTS = 0;
+const NETS = 1;
+const PINS = 2;
+const CHIPS = 3;
+const CHIP_PINS = 4;
+const NEEDS = 5;
+const WANTS = 6;
+const LIMITS = 7;
+const GROUND_NET = 8;
+const BOARD_WIDTH = 9;
+const BOARD_HEIGHT = 10;
+const LAYERS = 11;
+
+fn fits(size: [u64; 12]) -> (r: bool) = size[0] <= 400 and size[1] <= 400 and size[2] <= 3_000 and size[3] <= 200 and size[4] <= 5_000 and size[5] <= 1_000 and size[6] <= 1_000 and size[7] <= 8_000;

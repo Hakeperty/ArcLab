@@ -1,0 +1,391 @@
+// Turns an issue into one short line that says what is wrong and what to do. When the text does not fit, it ends early.
+use "library/builder.arcp";
+use "words.arcp";
+use "table.arcp";
+
+fn say_part(mut out: [u8], n: u64, t: [u8], from: u64, to: u64) -> (r: u64)
+  requires n <= out.len
+  ensures n <= r and r <= out.len
+{
+  if from > to or to > t.len { return n; }
+  return bld_add_part(mut out, n, t, from, to);
+}
+
+fn say_text(mut out: [u8], n: u64, w: [u8]) -> (r: u64)
+  requires n <= out.len
+  ensures n <= r and r <= out.len
+{
+  return bld_add_text(mut out, n, w);
+}
+
+// 3300 with the unit V is written as 3.3V.
+fn say_amount(mut out: [u8], n: u64, x: i64, unit: [u8]) -> (r: u64)
+  requires n <= out.len
+  ensures n <= r and r <= out.len
+{
+  let v = if x < 0 { 0 } else { x };
+  let mut c = bld_add_i64(mut out, n, v / 1_000);
+  let rest = v % 1_000;
+  if rest != 0 {
+    c = bld_add_byte(mut out, c, 46);
+    c = bld_add_byte(mut out, c, (48 + rest / 100) as u8);
+    if rest % 100 != 0 { c = bld_add_byte(mut out, c, (48 + rest / 10 % 10) as u8); }
+    if rest % 10 != 0 { c = bld_add_byte(mut out, c, (48 + rest % 10) as u8); }
+  }
+  return say_text(mut out, c, unit);
+}
+
+fn say_ohm(mut out: [u8], n: u64, x: i64) -> (r: u64)
+  requires n <= out.len
+  ensures n <= r and r <= out.len
+{
+  if x >= 1_000_000 { return say_amount(mut out, n, x / 1_000, "k"); }
+  return say_amount(mut out, n, x, "R");
+}
+
+fn say_farad(mut out: [u8], n: u64, x: i64) -> (r: u64)
+  requires n <= out.len
+  ensures n <= r and r <= out.len
+{
+  if x >= 1_000_000 { return say_amount(mut out, n, x / 1_000, "uF"); }
+  return say_amount(mut out, n, x, "nF");
+}
+
+fn say_ref(mut out: [u8], n: u64, t: [u8], parts: [Part], k: u64) -> (r: u64)
+  requires n <= out.len
+  ensures n <= r and r <= out.len
+{
+  if k >= parts.len { return n; }
+  return say_part(mut out, n, t, parts[k].from, parts[k].to);
+}
+
+// U1.VCC, or for the source of a supply line: supply VCC.
+fn say_pin(mut out: [u8], n: u64, t: [u8], parts: [Part], pins: [Pin], k: u64) -> (r: u64)
+  requires n <= out.len
+  ensures n <= r and r <= out.len
+{
+  if k >= pins.len { return n; }
+  let part = pins[k].part;
+  if part < parts.len and parts[part].kind == FEED {
+    let c = say_text(mut out, n, "supply ");
+    return say_part(mut out, c, t, pins[k].from, pins[k].to);
+  }
+  let mut c = say_ref(mut out, n, t, parts, part);
+  c = bld_add_byte(mut out, c, 46);
+  return say_part(mut out, c, t, pins[k].from, pins[k].to);
+}
+
+fn say_net(mut out: [u8], n: u64, t: [u8], nets: [Net], k: u64) -> (r: u64)
+  requires n <= out.len
+  ensures n <= r and r <= out.len
+{
+  if k >= nets.len { return say_text(mut out, n, "no net"); }
+  return say_part(mut out, n, t, nets[k].from, nets[k].to);
+}
+
+// The names of the pins of a part, for whoever used one that is not there.
+fn say_pins_of(mut out: [u8], n: u64, t: [u8], parts: [Part], pins: [Pin], k: u64) -> (r: u64)
+  requires n <= out.len
+  ensures n <= r and r <= out.len
+{
+  if k >= parts.len { return n; }
+  let p = parts[k];
+  let mut c = n;
+  let mut i: u64 = 0;
+  while i < p.many and i < 60
+    invariant n <= c and c <= out.len and i <= 60
+    decreases 60 - i
+  {
+    if p.first < pins.len and i < pins.len - p.first {
+      c = bld_add_byte(mut out, c, 32);
+      c = say_part(mut out, c, t, pins[p.first + i].from, pins[p.first + i].to);
+    }
+    i += 1;
+  }
+  return c;
+}
+
+// Issues in the text of the design. `a` is the line and x and y the word that is meant.
+fn say_reading(mut out: [u8], n: u64, t: [u8], parts: [Part], pins: [Pin], e: Issue) -> (r: u64)
+  requires n <= out.len
+  ensures n <= r and r <= out.len
+{
+  let mut c = say_text(mut out, n, "line ");
+  c = bld_add_u64(mut out, c, e.a);
+  c = say_text(mut out, c, ": ");
+  if e.code == 1 { return say_text(mut out, c, "the parts library is wrong here"); }
+  if e.x >= 0 and e.y >= e.x { c = say_part(mut out, c, t, e.x as u64, e.y as u64); }
+  if e.code == 2 { return say_text(mut out, c, " is no kind of line. Use board, supply, ground, part, net, nc or time"); }
+  if e.code == 3 { return say_text(mut out, c, "a part needs a name and a type, such as: part R1 resistor 1k 0603"); }
+  if e.code == 4 { return say_text(mut out, c, " is used twice. Give the second part another name"); }
+  if e.code == 5 { return say_text(mut out, c, " is not in the parts library. Use a part that is"); }
+  if e.code == 6 {
+    if e.b == RESISTOR { return say_text(mut out, c, " cannot be read. Write a resistor as: part R1 resistor 4.7k 0603"); }
+    if e.b == CAPACITOR { return say_text(mut out, c, " cannot be read. Write a capacitor as: part C1 capacitor 100nF 16V 0603"); }
+    if e.b == LED { return say_text(mut out, c, " cannot be read. Write an LED as: part D1 led red 0603"); }
+    return say_text(mut out, c, " does not belong in this line. Remove it");
+  }
+  if e.code == 7 { return say_text(mut out, c, " has no value. Add one, such as 1k, 100nF or red"); }
+  if e.code == 8 { return say_text(mut out, c, " is no pin. Write part and pin with a dot, such as U1.GND"); }
+  if e.code == 9 { return say_text(mut out, c, " is not on the board. Add a part line for it, or fix the name"); }
+  if e.code == 10 {
+    c = say_text(mut out, c, " does not exist. The pins are:");
+    return say_pins_of(mut out, c, t, parts, pins, e.b);
+  }
+  if e.code == 11 { return say_text(mut out, c, " is already in another net. A pin can be in one net only"); }
+  if e.code == 12 { return say_text(mut out, c, "write a supply with voltage (up to 60V) and current, such as: supply VCC 3.3V 500mA"); }
+  if e.code == 13 { return say_text(mut out, c, "the board line is missing or wrong. Write: board 30x20mm layers=2"); }
+  if e.code == 14 { return say_text(mut out, c, " needs a voltage rating, such as: part C1 capacitor 100nF 16V 0603"); }
+  if e.code == 15 { return say_text(mut out, c, "the design is too large for this version"); }
+  if e.code == 16 { return say_text(mut out, c, "there must be one ground line, such as: ground GND"); }
+  if e.code == 18 { return say_text(mut out, c, "write a time with a chip that is on the board, such as: time U1 1s or time U1 20ms"); }
+  if e.code == 17 { return say_text(mut out, c, "a net needs a name and pins, such as: net VCC U1.VCC C1.1"); }
+  return say_text(mut out, c, "unknown problem");
+}
+
+fn say_signal(mut out: [u8], n: u64, signal: u64) -> (r: u64)
+  requires n <= out.len
+  ensures n <= r and r <= out.len
+{
+  if signal == 1 { return say_text(mut out, n, "SDA"); }
+  if signal == 2 { return say_text(mut out, n, "SCL"); }
+  if signal == 3 { return say_text(mut out, n, "MOSI"); }
+  if signal == 4 { return say_text(mut out, n, "MISO"); }
+  if signal == 5 { return say_text(mut out, n, "SCK"); }
+  if signal == 6 { return say_text(mut out, n, "TX"); }
+  return say_text(mut out, n, "RX");
+}
+
+// Issues about pins. `a` is the pin, `b` another one.
+fn say_about_pin(mut out: [u8], n: u64, t: [u8], parts: [Part], pins: [Pin], nets: [Net], e: Issue) -> (r: u64)
+  requires n <= out.len
+  ensures n <= r and r <= out.len
+{
+  let mut c = say_pin(mut out, n, t, parts, pins, e.a);
+  if e.code == 20 { return say_text(mut out, c, " is in no net. Connect it, or mark it with nc"); }
+  if e.code == 21 { return say_text(mut out, c, " is in a net and also marked with nc. Remove one of them"); }
+  if e.code == 22 or e.code == 23 {
+    c = say_text(mut out, c, " and ");
+    c = say_pin(mut out, c, t, parts, pins, e.b);
+    if e.code == 22 { return say_text(mut out, c, " both feed the same net. Put them in separate nets"); }
+    return say_text(mut out, c, " are both outputs in the same net. Put them in separate nets");
+  }
+  if e.code == 24 { return say_text(mut out, c, " must be in the ground net"); }
+  if e.code == 25 { return say_text(mut out, c, " is tied straight to ground. Move it to another net, or leave it unconnected when it is not used"); }
+  if e.code == 29 { return say_text(mut out, c, " cannot stay unconnected. Connect it, or remove the part"); }
+  if e.code == 35 { return say_text(mut out, c, " is tied straight to a supply, which can short it. Move it to another net or add a resistor"); }
+  if e.code == 36 {
+    c = say_text(mut out, c, " and ");
+    c = say_pin(mut out, c, t, parts, pins, e.b);
+    return say_text(mut out, c, " of the same part are joined. Put them in separate nets");
+  }
+  if e.code == 37 { return say_text(mut out, c, " is marked nc. Connect it, remove it from its header line, or call it NC there"); }
+  if e.code == 38 or e.code == 39 {
+    c = say_text(mut out, c, " is in net ");
+    c = say_net(mut out, c, t, nets, e.b);
+    if e.code == 38 { return say_text(mut out, c, ". A connector pin and its net need the same name. Move the pin, or rename one of them"); }
+    let signal = if e.a < pins.len { pins[e.a].signal } else { 0 };
+    if signal == 0 { return say_text(mut out, c, ", but this chip has another pin for that signal. Move it to that pin"); }
+    c = say_text(mut out, c, " but is made for ");
+    c = say_signal(mut out, c, signal);
+    c = say_text(mut out, c, ". Put it in a net whose name begins with ");
+    return say_signal(mut out, c, signal);
+  }
+  if e.code == 45 { return say_text(mut out, c, " must not share its net with a signal, a supply or ground, only with resistors and capacitors. Put it in a net of its own"); }
+  if e.code == 46 { return say_text(mut out, c, " is on the lower side, so the diode conducts and shorts the supply. Turn the diode round"); }
+  if e.code == 59 { return say_text(mut out, c, " is an output and cannot read the button in its net. Use another pin"); }
+  if e.code == 66 {
+    c = say_text(mut out, c, " is ");
+    c = say_amount(mut out, c, e.x, "V below its source when on, but ");
+    c = say_amount(mut out, c, e.y, if e.x > e.y { "V is the most that it stands" } else { "V is the least that it needs" });
+    return say_text(mut out, c, ". Change what holds the gate");
+  }
+  if e.code == 49 { return say_text(mut out, c, " is reserved and has to stay unconnected. Take it out of its net"); }
+  if e.code == 70 { return say_text(mut out, c, " never changes, so what it controls stays as it is. Connect it to the output, connector or button that switches it"); }
+  if e.code == 74 { return say_text(mut out, c, " has to be joined to its twin of the other half, because the outputs of both halves are joined. Put both in one net, or separate the outputs"); }
+  if e.code == 71 {
+    c = say_text(mut out, c, " and ");
+    c = say_pin(mut out, c, t, parts, pins, e.b);
+    return say_text(mut out, c, " measure the voltage across a resistor. Put one between them, such as: part R1 resistor 0.1R 2512");
+  }
+  if e.code == 72 {
+    c = say_text(mut out, c, " and ");
+    c = say_pin(mut out, c, t, parts, pins, e.b);
+    return say_text(mut out, c, " measure the same net. Give each its own, or join the unused one to ground");
+  }
+  if e.code == 40 {
+    c = say_text(mut out, c, " is joined to a supply of ");
+    c = say_amount(mut out, c, e.x, "V, which is only right up to ");
+    return say_amount(mut out, c, e.y, "V. Give it a net of its own with a capacitor");
+  }
+  if e.code == 47 {
+    c = say_text(mut out, c, " has to be joined to the supply of its chip when that is below ");
+    return say_amount(mut out, c, e.y, "V");
+  }
+  if e.code == 44 { return say_text(mut out, c, " has nothing to talk to. Connect it to a pin of another chip or a connector"); }
+  if e.code == 30 {
+    c = say_text(mut out, c, " gets no power. Connect it to a supply of ");
+    c = say_amount(mut out, c, e.x, "V to ");
+    return say_amount(mut out, c, e.y, "V");
+  }
+  let volt = if e.a < pins.len { pins[e.a].volt } else { 0 };
+  if e.code == 31 {
+    c = say_text(mut out, c, " gets ");
+    c = say_amount(mut out, c, volt, "V but needs ");
+    c = say_amount(mut out, c, e.x, "V to ");
+    return say_amount(mut out, c, e.y, "V. Use another supply or a regulator");
+  }
+  if e.code == 32 { return say_text(mut out, c, " is an input that nothing drives. Connect it to an output, a supply, ground or a pull-up resistor"); }
+  if e.code == 33 {
+    c = say_text(mut out, c, " gets ");
+    c = say_amount(mut out, c, e.x, "V but stands only ");
+    return say_amount(mut out, c, e.y, "V. Lower the voltage on this net");
+  }
+  if e.code == 34 {
+    c = say_text(mut out, c, " gets ");
+    c = say_amount(mut out, c, e.x, "V for a 1 but needs ");
+    return say_amount(mut out, c, e.y, "V. Use a level shifter or one supply for both parts");
+  }
+  if e.code >= 41 and e.code <= 43 {
+    return say_text(mut out, c, " needs ");
+  }
+  return say_text(mut out, c, " has an unknown problem");
+}
+
+// What a chip needs around it and does not have.
+fn say_want(mut out: [u8], n: u64, want: Want, code: u64) -> (r: u64)
+  requires n <= out.len
+  ensures n <= r and r <= out.len
+{
+  if code == 41 {
+    let mut c = say_text(mut out, n, "a capacitor of its own, ");
+    c = say_farad(mut out, c, want.low);
+    c = say_text(mut out, c, " to ");
+    c = say_farad(mut out, c, want.high);
+    if want.to != NONE { return say_text(mut out, c, ", from its net to its supply"); }
+    return say_text(mut out, c, ", from its net to ground");
+  }
+  let mut c = say_text(mut out, n, "a resistor, ");
+  c = say_ohm(mut out, c, want.low);
+  c = say_text(mut out, c, " to ");
+  c = say_ohm(mut out, c, want.high);
+  if code == 42 { return say_text(mut out, c, ", from its net to its supply"); }
+  return say_text(mut out, c, ", from its net to ground");
+}
+
+// Issues about parts and nets.
+fn say_about_part(mut out: [u8], n: u64, t: [u8], parts: [Part], nets: [Net], e: Issue) -> (r: u64)
+  requires n <= out.len
+  ensures n <= r and r <= out.len
+{
+  if e.code == 28 or e.code == 48 or e.code == 60 or e.code == 63 or e.code == 73 or e.code == 79 or e.code == 82 {
+    let mut c = say_text(mut out, n, "net ");
+    c = say_net(mut out, c, t, nets, e.a);
+    if e.code == 28 { return say_text(mut out, c, " has fewer than two pins. Connect it to something, or remove it when its pin is not used"); }
+    if e.code == 82 { return say_text(mut out, c, " has only a diode, so nothing feeds it. Connect it to the supply of its load, or write a supply line for it when that comes from outside"); }
+    if e.code == 79 { return say_text(mut out, c, " comes in and feeds nothing. Connect what it has to feed"); }
+    if e.code == 48 { return say_text(mut out, c, " leads to no chip. Connect it to the pin that uses it, or remove it"); }
+    if e.code == 73 { return say_text(mut out, c, " has only resistors and capacitors, and nothing uses its voltage. Connect it to the pin that does, or remove them"); }
+    if e.code == 63 { return say_text(mut out, c, " has no way in. Add a header pin for it"); }
+    c = say_text(mut out, c, " has to give ");
+    c = say_amount(mut out, c, e.x, "mA but its source gives at most ");
+    return say_amount(mut out, c, e.y, "mA. Use a stronger source or fewer loads");
+  }
+  let mut c = say_ref(mut out, n, t, parts, e.a);
+  if e.code == 26 { return say_text(mut out, c, " has both pins in the same net, so it does nothing. Move one pin"); }
+  if e.code == 27 { return say_text(mut out, c, " connects a supply straight to ground when pressed. Add a resistor"); }
+  if e.code == 50 { return say_text(mut out, c, " is not between a supply and ground. Connect A to the supply side and K to the ground side, with a resistor"); }
+  if e.code == 84 { return say_text(mut out, c, " gets no voltage, because that output can only pull low. Put the LED and its resistor between the supply and that pin, with K towards the pin"); }
+  if e.code == 51 { return say_text(mut out, c, " has no resistor. Put one in series, about 1k"); }
+  if e.code == 52 { return say_text(mut out, c, " gets too little voltage or is the wrong way round. A goes to the higher voltage and K to the lower one"); }
+  if e.code == 53 {
+    c = say_text(mut out, c, " gets ");
+    c = say_amount(mut out, c, e.x, "mA");
+    if e.x > e.y { c = say_text(mut out, c, ", more than 20mA. Use a larger resistor, about "); } else { c = say_text(mut out, c, ", too little to see. Use a smaller resistor, about "); }
+    return say_ohm(mut out, c, if e.b <= 1_000_000_000 { e.b as i64 } else { 1_000_000 });
+  }
+  if e.code == 54 {
+    c = say_text(mut out, c, " gets hot: ");
+    c = say_amount(mut out, c, e.x, "mW but it stands ");
+    return say_amount(mut out, c, e.y, "mW. Use a larger resistor value or size");
+  }
+  if e.code == 55 {
+    c = say_text(mut out, c, " is rated ");
+    c = say_amount(mut out, c, e.x, "V but gets ");
+    return say_amount(mut out, c, e.y, "V. Use a higher voltage rating");
+  }
+  if e.code == 56 {
+    c = say_text(mut out, c, " is ");
+    c = say_ohm(mut out, c, e.x);
+    if e.x > e.y { c = say_text(mut out, c, ", which is unusually large here. Use at most "); } else { c = say_text(mut out, c, ", which is unusually small here. Use at least "); }
+    c = say_ohm(mut out, c, e.y);
+    return say_text(mut out, c, ", or end its line with exact if it is meant");
+  }
+  if e.code == 67 { return say_text(mut out, c, " lies between two supplies. Take it out, or end its line with exact if it is meant"); }
+  if e.code == 68 {
+    c = say_text(mut out, c, " is ");
+    c = say_farad(mut out, c, e.x);
+    return say_text(mut out, c, ", which is too little to hold a supply. Use at least 1nF, or end its line with exact if it is meant");
+  }
+  if e.code == 69 { return say_text(mut out, c, " changes nothing: a resistor holds its net on the same side. Move the resistor to the other side"); }
+  if e.code == 57 { return say_text(mut out, c, " shares its resistor with another LED. Give each LED its own"); }
+  if e.code == 58 { return say_text(mut out, c, " holds an input in the same net too low. Put the input on the other side of the resistor"); }
+  if e.code == 80 {
+    c = say_text(mut out, c, " hangs on an output that gives only ");
+    c = say_amount(mut out, c, e.y, "mA when it is high, too little to see. Put the LED and its resistor between the supply and that pin");
+    return c;
+  }
+  if e.code == 83 { return say_text(mut out, c, " is dark while its chip works, because that output is low then. Put the LED and its resistor between the supply and that pin, if it has to show the work"); }
+  if e.code == 81 {
+    c = say_text(mut out, c, " is ");
+    c = say_ohm(mut out, c, e.x);
+    return say_text(mut out, c, " between the two lines of a bus. The end of a bus takes 120R, or leave it out");
+  }
+  if e.code == 77 {
+    if e.x == 1 { return say_text(mut out, c, " cannot keep time. It needs a resistor from its supply to THR and a capacitor from THR to ground"); }
+    return say_text(mut out, c, " cannot keep time. To blink it needs a resistor from its supply to DIS, one from DIS to THR and a capacitor from THR to ground, with TR and THR in one net");
+  }
+  if e.code == 78 {
+    c = say_text(mut out, c, " switches an empty capacitor of ");
+    c = say_farad(mut out, c, e.x);
+    c = say_text(mut out, c, " onto a regulator, whose voltage then drops for a moment. Use at most ");
+    c = say_farad(mut out, c, e.y);
+    return say_text(mut out, c, " behind it, or slow the switch with 10k before its gate and 100nF at it");
+  }
+  if e.code == 64 or e.code == 65 or e.code == 76 {
+    if e.code == 76 { c = say_text(mut out, c, " takes roughly "); } else { c = say_text(mut out, c, " takes "); }
+    c = say_amount(mut out, c, e.x / 1_000, "s");
+    if e.code == 65 { return say_text(mut out, c, ". Say what it should take, such as: time U1 1s"); }
+    if e.x > e.y { return say_text(mut out, c, ", which is too long. Use a smaller resistor or capacitor"); }
+    return say_text(mut out, c, ", which is too short. Use a larger resistor or capacitor");
+  }
+  if e.code == 61 {
+    c = say_text(mut out, c, " has ");
+    c = say_amount(mut out, c, e.x, "V between input and output but needs ");
+    return say_amount(mut out, c, e.y, "V. Raise its input voltage");
+  }
+  if e.code == 75 {
+    c = say_text(mut out, c, " gets too hot when its load never rests: ");
+    c = say_amount(mut out, c, e.x, "mW but it stands ");
+    return say_amount(mut out, c, e.y, "mW. Right for a radio that sends in bursts. Otherwise lower its input voltage");
+  }
+  if e.code == 62 {
+    c = say_text(mut out, c, " gets hot: ");
+    c = say_amount(mut out, c, e.x, "mW but it stands ");
+    return say_amount(mut out, c, e.y, "mW. Lower its input voltage or the load");
+  }
+  return say_text(mut out, c, " has an unknown problem");
+}
+
+fn say_issue(mut out: [u8], n: u64, t: [u8], parts: [Part], pins: [Pin], nets: [Net], wants: [Want], e: Issue) -> (r: u64)
+  requires n <= out.len
+  ensures r <= out.len
+{
+  if e.code < 20 { return say_reading(mut out, n, t, parts, pins, e); }
+  if e.code <= 25 or e.code == 29 or (30 <= e.code and e.code < 50 and e.code != 48) or e.code == 59 or e.code == 66 or (70 <= e.code and e.code <= 72) or e.code == 74 {
+    let c = say_about_pin(mut out, n, t, parts, pins, nets, e);
+    if 41 <= e.code and e.code <= 43 and e.b < wants.len { return say_want(mut out, c, wants[e.b], e.code); }
+    return c;
+  }
+  return say_about_part(mut out, n, t, parts, nets, e);
+}

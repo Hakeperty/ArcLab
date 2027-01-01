@@ -1,0 +1,128 @@
+// What the names say. The name of a net tells what it is for, so a connector pin has to bear the name of its net, and a net called SDA
+// takes the SDA pin of a chip that has one.
+// Proven here: no text and no table makes it fail. Tested, not proven: that names are compared as the comments say.
+use "library/text.arcp";
+use "words.arcp";
+use "table.arcp";
+
+// The signals that some pins are made for. 0 is none of them.
+fn signal_of(t: [u8], from: u64, to: u64) -> (r: u64)
+  ensures r <= 8
+{
+  if says(t, from, to, "any") { return ANY_SIGNAL; }
+  if says(t, from, to, "sda") { return 1; }
+  if says(t, from, to, "scl") { return 2; }
+  if says(t, from, to, "mosi") { return 3; }
+  if says(t, from, to, "miso") { return 4; }
+  if says(t, from, to, "sck") { return 5; }
+  if says(t, from, to, "tx") { return 6; }
+  if says(t, from, to, "rx") { return 7; }
+  return 0;
+}
+
+// Is there no border between these two bytes, because both are digits or both are letters?
+fn run_on(a: u8, b: u8) -> (r: bool)
+{
+  if is_digit(a) { return is_digit(b); }
+  return ((65 <= a and a <= 90) or (97 <= a and a <= 122)) and ((65 <= b and b <= 90) or (97 <= b and b <= 122));
+}
+
+// Does the first name begin with the second? SDA_LOW and SDA2 begin with SDA, SDAX does not.
+fn begins(t: [u8], a: u64, a_to: u64, b: u64, b_to: u64) -> (r: bool)
+{
+  if a >= a_to or a_to > t.len or b >= b_to or b_to > t.len { return false; }
+  let n = b_to - b;
+  if n > a_to - a { return false; }
+  if not same_name(t, a, a + n, b, b_to) { return false; }
+  return a + n == a_to or not run_on(t[a + n - 1], t[a + n]);
+}
+
+// Does the first name end with the second? BUS_SDA ends with SDA.
+fn ends(t: [u8], a: u64, a_to: u64, b: u64, b_to: u64) -> (r: bool)
+{
+  if a >= a_to or a_to > t.len or b >= b_to or b_to > t.len { return false; }
+  let n = b_to - b;
+  if n >= a_to - a { return false; }
+  let at = a_to - n;
+  if not same_name(t, at, a_to, b, b_to) { return false; }
+  return not run_on(t[at - 1], t[at]);
+}
+
+fn names_agree(t: [u8], net: Net, from: u64, to: u64) -> (r: bool)
+{
+  return begins(t, net.from, net.to, from, to) or ends(t, net.from, net.to, from, to) or begins(t, from, to, net.from, net.to);
+}
+
+// The signal whose name this name begins with, in large or small letters, or 0.
+fn signal_named(t: [u8], from: u64, to: u64) -> (r: u64)
+  ensures r <= 7
+{
+  if from >= to or to > t.len { return 0; }
+  let names = "sdasclmosimisoscktxrx";
+  let mut at: u64 = 0;
+  let mut k: u64 = 1;
+  while k <= 7
+    invariant 1 <= k and k <= 8 and at <= 4 * (k - 1)
+    decreases 8 - k
+  {
+    let n: u64 = if k == 3 or k == 4 { 4 } else if k >= 6 { 2 } else { 3 };
+    if n <= to - from and at + n <= names.len and same_letters(t, from, names, at, n) and (from + n == to or not run_on(t[from + n - 1], t[from + n])) { return k; }
+    at += n;
+    k += 1;
+  }
+  return 0;
+}
+
+// Does this name begin with CLK? Many makers and models call the clock of SPI so. But a knob that turns has such a pin too, and a controller can
+// make any clock, so the name asks nothing of a controller.
+fn is_clock(t: [u8], from: u64, to: u64) -> (r: bool)
+{
+  if from >= to or to > t.len or 3 > to - from { return false; }
+  return same_letters(t, from, "clk", 0, 3) and (from + 3 == to or not run_on(t[from + 2], t[from + 3]));
+}
+
+// Does this part have a pin for the signal?
+fn has_signal(pins: [Pin], part: Part, signal: u64) -> (r: bool)
+{
+  let mut k: u64 = 0;
+  while k < part.many and k < 1_100
+    invariant k <= 1_100
+    decreases 1_100 - k
+  {
+    if part.first < pins.len and k < pins.len - part.first and pins[part.first + k].signal == signal { return true; }
+    k += 1;
+  }
+  return false;
+}
+
+// Writes at each pin whether its name agrees with its net, and which signal it has to be. `claim` stays 0 when the names ask nothing.
+fn tell_names(t: [u8], nets: [Net], n: u64, mut pins: [Pin], p: u64, parts: [Part], wants: [Want], w: u64)
+  requires n <= nets.len and p <= pins.len and w <= wants.len
+{
+  let mut k: u64 = 0;
+  while k < w
+    invariant k <= w
+    decreases w - k
+  {
+    if wants[k].kind == NEED_PARTNER and wants[k].pin < pins.len and pins[wants[k].pin].signal != 0 { pins[wants[k].pin].fixed = true; }
+    k += 1;
+  }
+  k = 0;
+  while k < p
+    invariant k <= p
+    decreases p - k
+  {
+    let net = pins[k].net;
+    if net < n {
+      if pins[k].role == OUTSIDE { pins[k].agrees = names_agree(t, nets[net], pins[k].from, pins[k].to); }
+      else if pins[k].part < parts.len and parts[pins[k].part].kind == CHIP and OUT <= pins[k].role and pins[k].role <= IN and pins[k].signal != ANY_SIGNAL and nets[net].source == NONE and not nets[net].ground {
+        let named = signal_named(t, nets[net].from, nets[net].to);
+        if named != 0 and has_signal(pins, parts[pins[k].part], named) { pins[k].claim = named; }
+        else if pins[k].fixed and is_clock(t, nets[net].from, nets[net].to) and has_signal(pins, parts[pins[k].part], 5) { pins[k].claim = 5; }
+        // A net with the name that the maker gives the pin, such as DI, is right too.
+        else if pins[k].fixed and not names_agree(t, nets[net], pins[k].from, pins[k].to) { pins[k].claim = NONE; }
+      }
+    }
+    k += 1;
+  }
+}

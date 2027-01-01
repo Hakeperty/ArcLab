@@ -1,0 +1,131 @@
+// Words and amounts in a text. Every function takes any text and any places.
+use "library/text.arcp";
+use "sums.arcp";
+
+const OHM = 1;
+const FARAD = 2;
+const VOLT = 3;
+const AMP = 4;
+const WATT = 5;
+const SECOND = 6;
+const PERCENT = 7;
+
+struct Word { from: u64, to: u64 }
+
+// The next word in the line that ends at `end`. When there is none, from and to are the same.
+fn next_word(t: [u8], at: u64, end: u64) -> (r: Word)
+  ensures r.from <= r.to and r.to <= t.len
+  ensures (at <= end and end <= t.len) implies (at <= r.from and r.to <= end)
+{
+  if at > end or end > t.len { return Word { from: 0, to: 0 }; }
+  let from = skip_spaces(t, at, end);
+  let mut k = from;
+  while k < end and not is_space(t[k])
+    invariant from <= k and k <= end
+    decreases end - k
+  {
+    k += 1;
+  }
+  return Word { from: from, to: k };
+}
+
+// Is this part of the text exactly the word w? Wrong places give false.
+fn says(t: [u8], from: u64, to: u64, w: [u8]) -> (r: bool)
+  ensures r implies (from <= to and to <= t.len and to - from == w.len)
+{
+  if from > to or to > t.len { return false; }
+  return is_word(t, from, to, w);
+}
+
+// Are two parts of the text the same? Wrong places give false. Large and small letters are the same.
+fn same_name(t: [u8], a: u64, a_to: u64, b: u64, b_to: u64) -> (r: bool)
+  ensures r implies (a <= a_to and a_to <= t.len and b <= b_to and b_to <= t.len and a_to - a == b_to - b)
+{
+  if a > a_to or a_to > t.len or b > b_to or b_to > t.len { return false; }
+  if a_to - a != b_to - b { return false; }
+  return same_letters(t, a, t, b, a_to - a);
+}
+
+// What one unit is worth in the unit of the tables, or 0 when it is no unit of this kind.
+fn unit_of(t: [u8], from: u64, to: u64, kind: u64) -> (r: i64)
+  ensures 0 <= r and r <= 1_000_000_000
+{
+  if kind == OHM {
+    if from == to or says(t, from, to, "R") or says(t, from, to, "ohm") { return 1_000; }
+    if says(t, from, to, "k") or says(t, from, to, "K") or says(t, from, to, "kohm") { return 1_000_000; }
+    if says(t, from, to, "M") { return 1_000_000_000; }
+    if says(t, from, to, "m") { return 1; }
+    return 0;
+  }
+  if kind == FARAD {
+    if says(t, from, to, "pF") or says(t, from, to, "p") { return 1; }
+    if says(t, from, to, "nF") or says(t, from, to, "n") { return 1_000; }
+    if says(t, from, to, "uF") or says(t, from, to, "u") { return 1_000_000; }
+    return 0;
+  }
+  if kind == VOLT {
+    if says(t, from, to, "V") { return 1_000; }
+    if says(t, from, to, "mV") { return 1; }
+    return 0;
+  }
+  if kind == AMP {
+    if says(t, from, to, "A") { return 1_000_000; }
+    if says(t, from, to, "mA") { return 1_000; }
+    if says(t, from, to, "uA") { return 1; }
+    return 0;
+  }
+  if kind == PERCENT { if says(t, from, to, "%") { return 1; } return 0; }
+  if kind == SECOND {
+    if says(t, from, to, "s") { return 1_000_000; }
+    if says(t, from, to, "ms") { return 1_000; }
+    if says(t, from, to, "us") { return 1; }
+    return 0;
+  }
+  if says(t, from, to, "W") { return 1_000_000; }
+  if says(t, from, to, "mW") { return 1_000; }
+  return 0;
+}
+
+fn ten_to(n: u64) -> (r: i64)
+  ensures 1 <= r and r <= 1_000_000
+{
+  if n == 0 { return 1; }
+  if n == 1 { return 10; }
+  if n == 2 { return 100; }
+  if n == 3 { return 1_000; }
+  if n == 4 { return 10_000; }
+  if n == 5 { return 100_000; }
+  return 1_000_000;
+}
+
+// Reads an amount such as 4.7k, 100nF, 3.3V or 20mA, or gives -1.
+// Tested, not proven: that it is the right number.
+fn amount(t: [u8], from: u64, to: u64, kind: u64) -> (r: i64)
+  ensures -1 <= r and r <= 1_000_000_000_000
+{
+  if from >= to or to > t.len { return -1; }
+  let mut k = from;
+  let mut number: i64 = 0;
+  let mut behind: u64 = 0;
+  let mut digits: u64 = 0;
+  let mut point = false;
+  while k < to and (is_digit(t[k]) or (t[k] == 46 and not point)) and number < 100_000_000 and behind < 6
+    invariant from <= k and k <= to and 0 <= number and number <= 1_000_000_000 and behind <= 6 and digits <= k - from
+    decreases to - k
+  {
+    if t[k] == 46 { point = true; }
+    else {
+      number = number * 10 + (t[k] as i64 - 48);
+      digits += 1;
+      if point { behind += 1; }
+    }
+    k += 1;
+  }
+  if digits == 0 { return -1; }
+  if k < to and is_digit(t[k]) { return -1; }
+  let unit = unit_of(t, k, to, kind);
+  if unit == 0 { return -1; }
+  let r = number * unit / ten_to(behind);
+  if r > 1_000_000_000_000 or r < 0 { return -1; }
+  return r;
+}

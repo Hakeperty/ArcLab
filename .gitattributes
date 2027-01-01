@@ -1,0 +1,2 @@
+# .arc files are board designs. GitHub takes them for Arc, a Lisp dialect.
+*.arc linguist-detectable=false

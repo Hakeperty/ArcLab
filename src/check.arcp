@@ -1,0 +1,118 @@
+// The checker: `check parts.txt board.arc`. Ends with 0 when the circuit passes, with 1 when it does not and with 2 when a file cannot be used.
+use "table.arcp";
+use "rules.arcp";
+use "read_parts.arcp";
+use "read_design.arcp";
+use "link.arcp";
+use "say.arcp";
+
+const SHOWN = 10;
+
+// Puts the first n bytes of `from` in `to`, from place `at` on.
+fn put_behind(mut to: [u8], at: u64, from: [u8], n: u64)
+  requires n <= from.len and at <= to.len and n <= to.len - at
+  ensures forall i in 0..n: to[at + i] == from[i]
+  ensures forall i in 0..at: to[i] == old(to)[i]
+{
+  let mut k: u64 = 0;
+  while k < n
+    invariant k <= n
+    invariant forall i in 0..k: to[at + i] == from[i]
+    invariant forall i in 0..at: to[i] == old(to)[i]
+    decreases n - k
+  {
+    to[at + k] = from[k];
+    k += 1;
+  }
+}
+
+// All rules. When this gives back 0, every contract of the rules holds for these tables.
+fn all_rules(pins: [Pin], p: u64, ground: u64, limits: [Limit], m: u64, mut issues: [Issue]) -> (r: u64)
+  requires p <= pins.len and p <= MAX_PINS and m <= limits.len and m <= MAX_LIMITS
+  ensures r <= 1_000_000
+  ensures r == 0 implies forall i in 0..p: pins[i].role == OPEN or pins[i].role == LEAVE or ((pins[i].net != NONE) == (not pins[i].free))
+  ensures r == 0 implies forall i in 0..p, j in 0..p: (i < j and pins[i].role == SOURCE and pins[j].role == SOURCE and pins[i].net != NONE and not ((pins[i].battery == CHARGER and pins[j].battery == FROM_OUTSIDE and 3_600 <= pins[j].high and pins[j].high <= pins[i].high) or (pins[j].battery == CHARGER and pins[i].battery == FROM_OUTSIDE and 3_600 <= pins[i].high and pins[i].high <= pins[j].high))) implies pins[i].net != pins[j].net
+  ensures r == 0 implies forall i in 0..p: pins[i].role == GROUND implies (pins[i].net == ground and ground != NONE)
+  ensures r == 0 implies forall i in 0..p: pins[i].role == POWER implies (pins[i].fed and pins[i].net != NONE and pins[i].volt >= 0 and pins[i].low <= pins[i].volt and pins[i].volt <= pins[i].high)
+  ensures r == 0 implies forall i in 0..p: (OUT <= pins[i].role and pins[i].role <= DRAIN and pins[i].net != NONE) implies pins[i].volt <= pins[i].high
+  ensures r == 0 implies forall i in 0..p: (pins[i].role == PASSIVE or pins[i].role == SOURCE) implies not pins[i].free
+  ensures r == 0 implies forall i in 0..p: (pins[i].role == OUT or pins[i].role == IO or pins[i].role == DRAIN) implies not pins[i].fed
+  ensures r == 0 implies forall i in 0..p: pins[i].role == OUTSIDE implies (pins[i].agrees and not pins[i].free)
+  ensures r == 0 implies forall i in 0..p: pins[i].claim == 0 or pins[i].claim == pins[i].signal
+  ensures r == 0 implies forall i in 0..p: pins[i].role == LEAVE implies pins[i].net == NONE
+  ensures r == 0 implies forall i in 0..m: limits[i].soft or (limits[i].low <= limits[i].have and limits[i].have <= limits[i].high)
+{
+  let a = check_settled(pins, p, mut issues, 0);
+  let b = check_one_source(pins, p, mut issues, a);
+  let c = check_one_output(pins, p, mut issues, b);
+  let d = check_ground(pins, p, ground, mut issues, c);
+  let e = check_power(pins, p, mut issues, d);
+  let f = check_logic(pins, p, mut issues, e);
+  let g = check_used(pins, p, mut issues, f);
+  let h = check_ties(pins, p, mut issues, g);
+  let i = check_same_part(pins, p, ground, mut issues, h);
+  let j = check_names(pins, p, mut issues, i);
+  let k = check_left(pins, p, mut issues, j);
+  return check_limits(limits, m, mut issues, k);
+}
+
+fn main(library: [u8; 4096], design: [u8; 4096]) -> (code: u8) {
+  let mut t = [0u8; 400_000];
+  let mut more = [0u8; 100_000];
+  let mut size_a = 0;
+  let mut size_b = 0;
+  t, size_a = read_file(library);
+  if size_a < 0 or size_a > 300_000 { print_error("cannot read the parts library"); return 2; }
+  more, size_b = read_file(design);
+  if size_b < 0 { print_error("cannot read the design"); return 2; }
+  let start = size_a as u64;
+  let end = start + size_b as u64;
+  put_behind(mut t, start, more, size_b as u64);
+
+  let mut chips = [Chip { from: 0, to: 0, first: 0, many: 0, first_need: 0, many_needs: 0, way: 0, at: 0, with: 0 }; 200];
+  let mut cpins = [ChipPin { number: 0, number_to: 0, from: 0, to: 0, role: 0, low: 0, high: 0, amp: 0, domain: 0, signal: 0, steady: false, battery: 0 }; 5_000];
+  let mut needs = [Need { kind: 0, a: 0, b: 0, low: 0, high: 0, full: 0, soft: false }; 1_000];
+  let mut parts = [Part { from: 0, to: 0, kind: 0, value: 0, rating: 0, heat: 0, first: 0, many: 0, chip: 0, line: 0, exact: false, time: 0 }; 400];
+  let mut nets = [Net { from: 0, to: 0, hard_high: -1, hard_low: -1, high: -1, drive: -1, own: 0, load: 0, amp: 0, source: NONE, ground: false }; 400];
+  let mut pins = [Pin { part: NONE, from: 0, to: 0, net: NONE, free: false, fed: false, role: 0, low: 0, high: 0, amp: 0, domain: NONE, volt: -1, drive: -1, signal: 0, claim: 0, fixed: false, agrees: true, steady: false, battery: 0 }; 3_000];
+  let mut wants = [Want { kind: 0, part: 0, pin: 0, net: NONE, to: NONE, low: 0, high: 0, full: 0, soft: false }; 1_000];
+  let mut limits = [Limit { code: 0, a: 0, b: 0, have: 0, low: 0, high: 0, soft: false }; 8_000];
+  let mut issues = [Issue { code: 0, a: 0, b: 0, x: 0, y: 0 }; 200];
+  let mut size = [0u64, 0, 0, 0, 0, 0, 0, 0, NONE, 0, 0, 0];
+
+  let wrong = read_library(t, start, mut chips, mut cpins, mut needs, mut size, mut issues);
+  if wrong > 0 { print_error("the parts library is wrong at line ", issues[0].a); return 2; }
+  let mut count = read_design(t, start, end, chips, cpins, mut parts, mut nets, mut pins, mut size, mut issues, 0);
+  if count == 0 {
+    link(t, mut nets, mut pins, mut parts, chips, cpins, needs, mut wants, mut limits, mut size);
+    if size[LIMITS] >= MAX_LIMITS or size[WANTS] >= MAX_WANTS { print_error("the design is too large for this version"); return 2; }
+    count = all_rules(pins, size[PINS], size[GROUND_NET], limits, size[LIMITS], mut issues);
+  }
+  if count == 0 { print("ok"); }
+  let mut out = [0u8; 2_000];
+  let mut k: u64 = 0;
+  while k < count and k < SHOWN
+    invariant k <= SHOWN
+    decreases SHOWN - k
+  {
+    let n = say_issue(mut out, 0, t, parts, pins, nets, wants, issues[k]);
+    print(out[0..n]);
+    k += 1;
+  }
+  if count > SHOWN { print("and ", count - SHOWN, " more"); }
+  // What is only unusual comes behind that, and does not reject the board.
+  let mut doubts = [Issue { code: 0, a: 0, b: 0, x: 0, y: 0 }; 200];
+  let many = check_soft(limits, size[LIMITS], mut doubts, 0);
+  k = 0;
+  while k < many and k < SHOWN
+    invariant k <= SHOWN
+    decreases SHOWN - k
+  {
+    let from = say_text(mut out, 0, "warning: ");
+    let n = say_issue(mut out, from, t, parts, pins, nets, wants, doubts[k]);
+    print(out[0..n]);
+    k += 1;
+  }
+  if many > SHOWN { print("and ", many - SHOWN, " more warnings"); }
+  return if count == 0 { 0 } else { 1 };
+}

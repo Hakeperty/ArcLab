@@ -1,0 +1,9 @@
+{
+  "name": "arclab-checker",
+  "private": true,
+  "description": "tscircuit without a layout, to read a design",
+  "dependencies": {
+    "@tscircuit/eval": "0.0.1907",
+    "@tscircuit/krt-wasm": "0.1.12"
+  }
+}

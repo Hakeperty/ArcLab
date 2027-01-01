@@ -1,0 +1,936 @@
+# The parts library. docs/parts.md says what the lines mean.
+# Pin numbers and names are compared with KiCad's symbols by tests/compare_pins.py. The voltages, currents and needs were compared with the
+# datasheet that is named at each chip, on December 31, 2026. What could not be found there says so.
+
+chip resistor
+pin 1 1 passive
+pin 2 2 passive
+
+chip capacitor
+pin 1 1 passive
+pin 2 2 passive
+
+chip led
+pin 2 A passive
+pin 1 K passive
+
+chip button
+pin 1 1 passive
+pin 2 2 passive
+
+# kicad AMS1117-3.3
+# datasheet: https://files.waveshare.com/upload/b/b8/AMS1117-datasheet.pdf
+# Heat: 90 degrees per watt, from 40 to 125 degrees.
+chip ams1117-3.3
+pin 2 VO source 3.3V 800mA
+pin 3 VI power 4.6V 12V 10mA
+pin 1 GND ground
+need capacitor VI 1uF 100uF
+need capacitor VO 22uF 100uF
+need regulator VI VO 1.3V 900mW
+
+# kicad AP2112K-3.3
+# datasheet: https://cdn.sparkfun.com/assets/2/e/d/f/2/AP2112_datasheet.pdf
+# Heat: 184 degrees per watt, from 40 to 125 degrees, rounded down. It needs 200 mV more than it gives at 300 mA
+# and 400 mV at 600 mA, at most. Below that the checker counts in proportion, but never under 100 mV, which is an assumption.
+chip ap2112k-3.3
+pin 1 VIN power 3.4V 6V 80uA
+pin 5 VOUT source 3.3V 600mA
+pin 2 GND ground
+pin 3 EN in VIN 6V 1.5V
+pin 4 NC open
+need capacitor VIN 1uF 100uF
+need capacitor VOUT 1uF 100uF
+need regulator VIN VOUT 0.4V 400mW 600mA
+
+# kicad ATtiny85-20S
+# datasheet: supply voltage only, Atmel 2586. The current is an estimate, and 60% is that of the related ATmega88PA. At most 10 MHz below 4.5 V.
+chip attiny85-20s
+pin 8 VCC power 2.7V 5.5V 12mA
+pin 1 PB5 io VCC auto 60%
+pin 2 PB3 io VCC auto 60%
+pin 3 PB4 io VCC auto 60%
+pin 4 GND ground
+pin 5 PB0 io VCC auto 60%
+pin 6 PB1 io VCC auto 60%
+pin 7 PB2 io VCC auto 60%
+need capacitor VCC 100nF 1uF
+
+# kicad ATmega328P-A
+# datasheet: supply voltage only, Atmel ATmega328P. The current is an estimate, and 60% is that of the related ATmega88PA. At most 4 MHz below
+# 2.7 V and 10 MHz below 4.5 V.
+chip atmega328p-a
+pin 4 VCC power 1.8V 5.5V 20mA
+pin 6 VCC power 1.8V 5.5V 0mA
+pin 18 AVCC power 1.8V 5.5V 1mA
+pin 3 GND ground
+pin 5 GND ground
+pin 21 GND ground
+pin 20 AREF open
+pin 19 ADC6 open
+pin 22 ADC7 open
+pin 1 PD3 io VCC auto 60%
+pin 2 PD4 io VCC auto 60%
+pin 7 PB6 io VCC auto 60%
+pin 8 PB7 io VCC auto 60%
+pin 9 PD5 io VCC auto 60%
+pin 10 PD6 io VCC auto 60%
+pin 11 PD7 io VCC auto 60%
+pin 12 PB0 io VCC auto 60%
+pin 13 PB1 io VCC auto 60%
+pin 14 PB2 io VCC auto 60%
+pin 15 PB3 io VCC auto 60%
+pin 16 PB4 io VCC auto 60%
+pin 17 PB5 io VCC auto 60%
+pin 23 PC0 io VCC auto 60%
+pin 24 PC1 io VCC auto 60%
+pin 25 PC2 io VCC auto 60%
+pin 26 PC3 io VCC auto 60%
+pin 27 PC4 io VCC auto 60%
+pin 28 PC5 io VCC auto 60%
+pin 29 PC6 io VCC auto 60%
+pin 30 PD0 io VCC auto 60%
+pin 31 PD1 io VCC auto 60%
+pin 32 PD2 io VCC auto 60%
+need capacitor VCC 100nF 1uF
+need capacitor AVCC 100nF 1uF
+need capacitor AREF 10nF 1uF
+need alone AREF supply
+signal sda PC4
+signal scl PC5
+signal mosi PB3
+signal miso PB4
+signal sck PB5
+signal tx PD1
+signal rx PD0
+
+# kicad BME280
+# datasheet: https://cdn.sparkfun.com/assets/5/3/0/f/7/BME280_Datasheet.pdf
+chip bme280
+pin 6 VDDIO power 1.2V 3.6V 1mA
+pin 8 VDD power 1.71V 3.6V 1mA
+pin 1 GND ground
+pin 2 CSB in VDDIO auto 80%
+pin 3 SDI io VDDIO auto 80%
+pin 4 SCK in VDDIO auto 80%
+pin 5 SDO in VDDIO auto 80%
+pin 7 GND ground
+need capacitor VDD 100nF 1uF
+need capacitor VDDIO 100nF 1uF
+need pull_up SDI 1k 10k
+need partner SDI
+need partner SCK
+need pull_up SCK 1k 10k
+signal sda SDI
+signal scl SCK
+# SPI: something drives CSB.
+when CSB moves
+be 5 SDO io VDDIO auto 80%
+need capacitor VDD 100nF 1uF
+need capacitor VDDIO 100nF 1uF
+need partner SDI
+need partner SDO
+need partner SCK
+signal mosi SDI
+signal miso SDO
+signal sck SCK
+
+# kicad SHT31-DIS
+# datasheet: https://sensirion.com/file/datasheet_sht3x_digital
+chip sht31-dis
+pin 5 VDD power 2.15V 5.5V 1.5mA
+pin 1 SDA io VDD
+pin 2 ADDR in VDD
+pin 3 ALERT out VDD
+pin 4 SCL in VDD
+pin 6 RESET open
+pin 7 R ground
+pin 8 VSS ground
+pin 9 VSS ground
+need capacitor VDD 100nF 1uF
+need pull_up SDA 1k 10k
+need partner SDA
+need partner SCL
+need pull_up SCL 1k 10k
+signal sda SDA
+signal scl SCL
+
+# kicad MPU-6050
+# datasheet: https://alliance.seas.upenn.edu/~medesign/wiki/uploads/Guides/MPU6050_datasheet.pdf
+# Not checked: that VLOGIC is at most VDD.
+chip mpu-6050
+pin 8 VLOGIC power 1.71V 3.46V 1mA
+pin 13 VDD power 2.375V 3.46V 4mA
+pin 1 CLKIN in VLOGIC
+pin 6 AUX_DA open
+pin 7 AUX_CL open
+pin 9 AD0 in VLOGIC
+pin 10 REGOUT open
+pin 11 FSYNC in VLOGIC
+pin 12 INT out VLOGIC
+pin 18 GND ground
+pin 19 RESV leave
+pin 20 CPOUT open
+pin 21 RESV leave
+pin 22 RESV leave
+pin 23 SCL in VLOGIC
+pin 24 SDA io VLOGIC
+pin 2 NC open
+pin 3 NC open
+pin 4 NC open
+pin 5 NC open
+pin 14 NC open
+pin 15 NC open
+pin 16 NC open
+pin 17 NC open
+need capacitor VDD 100nF 1uF
+need capacitor VLOGIC 10nF 1uF
+need capacitor REGOUT 100nF 100nF
+need capacitor CPOUT 2.2nF 2.2nF
+need pull_up SDA 1k 10k
+need partner SDA
+need partner SCL
+need pull_up SCL 1k 10k
+signal sda SDA
+signal scl SCL
+need alone REGOUT
+need alone CPOUT
+
+# kicad 24LC256
+# datasheet: https://ece-classes.usc.edu/ee459/library/datasheets/24LC256.pdf
+chip 24lc256
+pin 8 VCC power 2.5V 5.5V 3mA
+pin 1 A0 in VCC
+pin 2 A1 in VCC
+pin 3 A2 in VCC
+pin 4 GND ground
+pin 5 SDA io VCC
+pin 6 SCL in VCC
+pin 7 WP in VCC
+need capacitor VCC 100nF 1uF
+need pull_up SDA 1k 10k
+need partner SDA
+need partner SCL
+need pull_up SCL 1k 10k
+signal sda SDA
+signal scl SCL
+
+# kicad DS18B20
+# datasheet: https://www.analog.com/media/en/knowledge-bundles/ds18b20.md
+chip ds18b20
+pin 3 VDD power 3V 5.5V 1.5mA
+pin 1 GND ground
+pin 2 DQ io VDD auto 2.2V
+need pull_up DQ 2k 10k
+need partner DQ
+# Powered through DQ. Not checked: that a MOSFET or a controller pin holds DQ up while it measures.
+when VDD grounded
+be 3 VDD ground
+be 2 DQ io any 5.5V 2.2V
+need pull_up DQ 2k 10k
+need partner DQ
+
+# kicad 2N7002
+# datasheet: https://www.onsemi.com/pdf/datasheet/2n7002l-d.pdf
+# Its resistance is only given from 5 V at the gate on. At 3.3 V it conducts, but only for small currents such as a level shifter.
+chip 2n7002
+pin 1 G in any 20V 2.5V
+pin 2 S passive
+pin 3 D drain 60V
+prefer pull_down G 1k 1M
+need switch D S
+
+# kicad AO3400A
+# datasheet: https://www.aosmd.com/res/datasheets/AO3400A.pdf
+chip ao3400a
+pin 1 G in any 12V 2.5V
+pin 2 S passive
+pin 3 D drain 30V
+prefer pull_down G 1k 1M
+need switch D S
+
+# kicad 74HC595
+# datasheet: https://ti.com/document-viewer/SN74HC594/datasheet/specifications (the SN74HC594, which has the same limits)
+chip 74hc595
+pin 16 VCC power 2V 6V 160uA
+pin 15 QA out VCC
+pin 1 QB out VCC
+pin 2 QC out VCC
+pin 3 QD out VCC
+pin 4 QE out VCC
+pin 5 QF out VCC
+pin 6 QG out VCC
+pin 7 QH out VCC
+pin 8 GND ground
+pin 9 QH_OUT out VCC
+pin 10 SRCLR in VCC
+pin 11 SRCLK in VCC
+pin 12 RCLK in VCC
+pin 13 OE in VCC
+pin 14 SER in VCC
+need capacitor VCC 100nF 1uF
+need partner SER
+need partner SRCLK
+need partner RCLK
+
+# kicad NE555D
+# datasheet: https://www.ti.com/lit/gpn/NE555
+# TR switches at a third of VCC, at most 2.2 V at 5 V and 5.6 V at 15 V.
+chip ne555d
+pin 8 VCC power 4.5V 16V 15mA
+pin 1 GND ground
+pin 2 TR in VCC auto 45%
+pin 3 Q out VCC always
+pin 4 RESET in VCC auto 1V
+pin 5 CV open
+pin 6 THR in VCC
+pin 7 DIS drain 16V
+need capacitor CV 1nF 1uF
+need pull_up DIS 1k 1M
+need capacitor THR 100pF 1000uF
+need capacitor VCC 100nF 1uF
+need alone CV
+need move TR
+need time DIS THR
+# A latch, set at TR and cleared at RESET.
+when THR grounded
+be 6 THR ground
+need capacitor CV 1nF 1uF
+need capacitor VCC 100nF 1uF
+need alone CV
+need move TR
+# Diodes, a potentiometer or a transistor at the capacitor. The time is only worked out roughly.
+when THR moves
+need capacitor CV 1nF 1uF
+prefer pull_up DIS 1k 1M
+need capacitor THR 100pF 1000uF
+need capacitor VCC 100nF 1uF
+need alone CV
+need move TR
+need about THR DIS
+
+# kicad MCP73831-2-OT
+# datasheet: https://cdn.sparkfun.com/assets/2/c/c/5/a/MCP73831.pdf
+# It works from 3.75 V on, but fills a cell to 4.2 V only from about 4.5 V.
+chip mcp73831-2-ot
+pin 3 VBAT source 4.2V 500mA charger
+pin 4 VDD power 4.5V 6V 1.5mA
+pin 1 STAT out VDD
+pin 2 VSS ground
+pin 5 PROG open
+need capacitor VDD 4.7uF 47uF
+need capacitor VBAT 4.7uF 47uF
+need pull_down PROG 2k 67k
+need current PROG VDD 1000V
+need alone PROG
+# Low while it charges, high when it is done.
+need low STAT
+
+# kicad MAX3485
+# datasheet: https://www.analog.com/media/en/knowledge-bundles/max3483-max3491.md
+# Current: 2.2 mA for itself, and the rest for a bus with end resistors.
+chip max3485
+pin 8 VCC power 3V 3.6V 60mA
+pin 1 RO out VCC
+pin 2 RE in VCC 7V 2V
+pin 3 DE in VCC 7V 2V
+pin 4 DI in VCC 7V 2V
+pin 5 GND ground
+pin 6 A passive
+pin 7 B passive
+need partner A
+need partner B
+need capacitor VCC 100nF 1uF
+need alone A
+need alone B
+# 120 ohm at an end of the line. More in parallel, or a longer line, gives less.
+need end A B 50R 200R
+need partner DI
+need partner RO
+
+# kicad WS2812B
+# datasheet: https://learn.watterott.com/kb/ws281x/WS2812B-v5.pdf
+# Version 5 reads a 1 from 63% on and needs no capacitor. The values here are the stricter ones of older versions. The current is an estimate.
+chip ws2812b
+pin 1 VDD power 3.7V 5.3V 60mA
+pin 2 DOUT out VDD
+pin 3 VSS ground
+pin 4 DIN in VDD
+need capacitor VDD 100nF 1uF
+need partner DIN
+
+# kicad USB_C_Receptacle_USB2.0_16P
+chip usb-c-16p
+pin A4 VBUS source 5V 500mA
+pin A9 VBUS passive
+pin B4 VBUS passive
+pin B9 VBUS passive
+pin A1 GND ground
+pin A12 GND ground
+pin B1 GND ground
+pin B12 GND ground
+pin A5 CC1 passive
+pin B5 CC2 passive
+pin A6 D+ open
+pin A7 D- open
+pin B6 D+ open
+pin B7 D- open
+pin A8 SBU1 open
+pin B8 SBU2 open
+pin S1 SHIELD open
+need pull_down CC1 5k 5.2k
+need pull_down CC2 5k 5.2k
+need alone CC1
+need alone CC2
+
+# kicad CH340C
+# datasheet: https://mikrocontroller.net/attachment/542518/CH340_USB_UART.pdf
+# From 3.1 to 3.6 V, V3 is joined to VCC. From 4 to 5.3 V it has a capacitor of its own.
+chip ch340c
+pin 16 VCC power 3.1V 5.3V 20mA
+pin 1 GND ground
+pin 2 TXD out VCC
+pin 3 RXD in VCC auto 2V
+pin 4 V3 open
+pin 5 UD+ passive
+pin 6 UD- passive
+pin 7 NC open
+pin 8 OUT open
+pin 9 CTS open
+pin 10 DSR open
+pin 11 RI open
+pin 12 DCD open
+pin 13 DTR open VCC always
+pin 14 RTS open VCC always
+pin 15 R232 open
+need capacitor VCC 100nF 1uF
+need capacitor V3 100nF 100nF
+need alone V3
+need joined V3 VCC 3.1V 3.6V
+need apart V3 VCC 4V 5.3V
+need partner RXD
+need rest RXD
+need partner TXD
+
+# kicad ESP32-WROOM-32E
+# datasheet: https://documentation.espressif.com/esp32-wroom-32e_esp32-wroom-32ue_datasheet_en.html
+# The current is the highest peak, 379 mA. The datasheet asks for a supply of at least 500 mA.
+chip esp32-wroom-32e
+pin 2 VDD power 3V 3.6V 380mA
+pin 1 GND ground
+pin 15 GND ground
+pin 38 GND ground
+pin 39 GND ground
+pin 3 EN in VDD auto 75%
+pin 4 SENSOR_VP open
+pin 5 SENSOR_VN open
+pin 6 IO34 open
+pin 7 IO35 open
+pin 17 NC open
+pin 18 NC open
+pin 19 NC open
+pin 20 NC open
+pin 21 NC open
+pin 22 NC open
+pin 32 NC open
+pin 8 IO32 io VDD auto 75%
+pin 9 IO33 io VDD auto 75%
+pin 10 IO25 io VDD auto 75%
+pin 11 IO26 io VDD auto 75%
+pin 12 IO27 io VDD auto 75%
+pin 13 IO14 io VDD auto 75%
+pin 14 IO12 io VDD auto 75%
+pin 16 IO13 io VDD auto 75%
+pin 23 IO15 io VDD auto 75%
+pin 24 IO2 io VDD auto 75%
+pin 25 IO0 io VDD auto 75%
+pin 26 IO4 io VDD auto 75%
+pin 27 IO16 io VDD auto 75%
+pin 28 IO17 io VDD auto 75%
+pin 29 IO5 io VDD auto 75%
+pin 30 IO18 io VDD auto 75%
+pin 31 IO19 io VDD auto 75%
+pin 33 IO21 io VDD auto 75%
+pin 34 IO3 io VDD auto 75%
+pin 35 IO1 io VDD auto 75%
+pin 36 IO22 io VDD auto 75%
+pin 37 IO23 io VDD auto 75%
+# 380 mA is for sending without a pause. On average: our assumption that it sends a quarter of the time and else receives, at 112 mA.
+need average VDD 180mA
+need capacitor VDD 10uF 100uF
+need capacitor VDD 100nF 1uF
+need pull_up EN 5k 20k
+need capacitor EN 100nF 10uF
+
+# kicad ESP32-WROOM-32
+# datasheet: https://www.espressif.com/sites/default/files/documentation/esp32-wroom-32_datasheet_en.pdf
+# As the 32E, but pins 17 to 22 go to the flash memory inside. The datasheet does not recommend them for anything else.
+chip esp32-wroom-32
+pin 2 VDD power 3V 3.6V 380mA
+pin 1 GND ground
+pin 15 GND ground
+pin 38 GND ground
+pin 39 GND ground
+pin 3 EN in VDD auto 75%
+pin 4 SENSOR_VP open
+pin 5 SENSOR_VN open
+pin 6 IO34 open
+pin 7 IO35 open
+pin 17 SHD/SD2 leave
+pin 18 SWP/SD3 leave
+pin 19 SCS/CMD leave
+pin 20 SCK/CLK leave
+pin 21 SDO/SD0 leave
+pin 22 SDI/SD1 leave
+pin 32 NC open
+pin 8 IO32 io VDD auto 75%
+pin 9 IO33 io VDD auto 75%
+pin 10 IO25 io VDD auto 75%
+pin 11 IO26 io VDD auto 75%
+pin 12 IO27 io VDD auto 75%
+pin 13 IO14 io VDD auto 75%
+pin 14 IO12 io VDD auto 75%
+pin 16 IO13 io VDD auto 75%
+pin 23 IO15 io VDD auto 75%
+pin 24 IO2 io VDD auto 75%
+pin 25 IO0 io VDD auto 75%
+pin 26 IO4 io VDD auto 75%
+pin 27 IO16 io VDD auto 75%
+pin 28 IO17 io VDD auto 75%
+pin 29 IO5 io VDD auto 75%
+pin 30 IO18 io VDD auto 75%
+pin 31 IO19 io VDD auto 75%
+pin 33 IO21 io VDD auto 75%
+pin 34 IO3 io VDD auto 75%
+pin 35 IO1 io VDD auto 75%
+pin 36 IO22 io VDD auto 75%
+pin 37 IO23 io VDD auto 75%
+# 380 mA is for sending without a pause. On average: our assumption that it sends a quarter of the time and else receives, at 112 mA.
+need average VDD 180mA
+need capacitor VDD 10uF 100uF
+need capacitor VDD 100nF 1uF
+need pull_up EN 5k 20k
+need capacitor EN 100nF 10uF
+
+# datasheet: https://www.panjit.com.tw/upload/datasheet/1N4148W.pdf
+# Not checked: the reverse voltage of a diode.
+# kicad 1N4148W
+chip 1n4148w
+pin 1 K passive
+pin 2 A passive
+need block K A
+need feed K A 1V 200mA
+
+# kicad 1N4148WS
+# datasheet: https://www.onsemi.com/download/data-sheet/pdf/1n4148ws-d.pdf. The voltage at 150 mA is that of the parts at JLCPCB.
+# The small package of the 1N4148W, which stands less current.
+chip 1n4148ws
+pin 1 K passive
+pin 2 A passive
+need block K A
+need feed K A 1.25V 150mA
+
+# datasheet: https://www.vishay.com/docs/88746/ss12.pdf
+# 0.4 V is a typical value at a few hundred mA. At 1 A it is up to 0.5 V.
+# kicad SS14
+chip ss14
+pin 1 K passive
+pin 2 A passive
+need block K A
+need feed K A 0.4V 1A
+
+# kicad SS34
+# datasheet: https://www.lcsc.com/datasheet/lcsc_datasheet_2407101107_MDD-Microdiode-Semiconductor-SS34_C8678.pdf
+# The 0.55 V at 3 A is from the listing of this part at JLCPCB, because the datasheet did not open here. Vishay's SS34 is in a larger package and loses 0.5 V.
+chip ss34
+pin 1 K passive
+pin 2 A passive
+need block K A
+need feed K A 0.55V 3A
+
+# Protects two USB data lines against static electricity.
+# kicad PRTR5V0U2X
+# datasheet: https://assets.nexperia.com/documents/data-sheet/PRTR5V0U2X.pdf
+# The current is the leakage, rounded up. The lowest supply is an assumption, the datasheet gives only the highest.
+chip prtr5v0u2x
+pin 1 GND ground
+pin 2 I/O1 open
+pin 3 I/O2 open
+pin 4 VCC power 1V 5.5V 1uA
+
+# datasheet: https://aosmd.com/sites/default/files/res/data_sheets/AO3401A.pdf
+# To switch off, its gate has to come within 10% of the supply at S. It conducts both ways when it is on, and
+# its inner diode leads from D to S. That it is switched on is taken for granted. A supply that it switches, at D, is none for a pull-up.
+# kicad AO3401A
+chip ao3401a
+pin 2 S passive
+pin 1 G in S 12V 90%
+pin 3 D passive
+prefer pull_up G 1k 1M
+need gate G S 2.5V 12V
+need feed D S 0V 4A
+need feed S D 0.1V 4A
+
+# datasheet: https://ti.com/lit/pdf/SLRS027
+# An input that is not used goes to ground.
+# kicad ULN2003A
+chip uln2003a
+pin 8 GND ground
+pin 1 I1 in any 30V 2.4V
+pin 2 I2 in any 30V 2.4V
+pin 3 I3 in any 30V 2.4V
+pin 4 I4 in any 30V 2.4V
+pin 5 I5 in any 30V 2.4V
+pin 6 I6 in any 30V 2.4V
+pin 7 I7 in any 30V 2.4V
+pin 9 COM open
+pin 16 O1 drain 50V
+pin 15 O2 drain 50V
+pin 14 O3 drain 50V
+pin 13 O4 drain 50V
+pin 12 O5 drain 50V
+pin 11 O6 drain 50V
+pin 10 O7 drain 50V
+# Resistors in the chip hold each input at ground, so an input may stay open when its output is not used either.
+need rest I1 O1
+need rest I2 O2
+need rest I3 O3
+need rest I4 O4
+need rest I5 O5
+need rest I6 O6
+need rest I7 O7
+
+# datasheet: https://www.farnell.com/datasheets/4797368.pdf
+# GPA7 and GPB7 are output only since revision D.
+# kicad MCP23017_SO
+chip mcp23017
+pin 9 VDD power 1.8V 5.5V 1mA
+pin 10 VSS ground
+pin 1 GPB0 io VDD auto 80%
+pin 2 GPB1 io VDD auto 80%
+pin 3 GPB2 io VDD auto 80%
+pin 4 GPB3 io VDD auto 80%
+pin 5 GPB4 io VDD auto 80%
+pin 6 GPB5 io VDD auto 80%
+pin 7 GPB6 io VDD auto 80%
+pin 8 GPB7 out VDD
+pin 21 GPA0 io VDD auto 80%
+pin 22 GPA1 io VDD auto 80%
+pin 23 GPA2 io VDD auto 80%
+pin 24 GPA3 io VDD auto 80%
+pin 25 GPA4 io VDD auto 80%
+pin 26 GPA5 io VDD auto 80%
+pin 27 GPA6 io VDD auto 80%
+pin 28 GPA7 out VDD
+pin 11 NC open
+pin 12 SCK in VDD auto 80%
+pin 13 SDA io VDD auto 80%
+pin 14 NC open
+pin 15 A0 in VDD
+pin 16 A1 in VDD
+pin 17 A2 in VDD
+pin 18 RESET in VDD auto 80%
+pin 19 INTB out VDD
+pin 20 INTA out VDD
+need capacitor VDD 100nF 1uF
+need pull_up SDA 1k 10k
+need partner SDA
+need partner SCK
+need pull_up SCK 1k 10k
+signal sda SDA
+signal scl SCK
+
+# datasheet: https://www.ti.com/lit/gpn/PCF8574
+# kicad PCF8574
+chip pcf8574
+pin 16 VDD power 2.5V 6V 100uA
+pin 8 VSS ground
+pin 1 A0 in VDD
+pin 2 A1 in VDD
+pin 3 A2 in VDD
+pin 4 P0 io VDD
+pin 5 P1 io VDD
+pin 6 P2 io VDD
+pin 7 P3 io VDD
+pin 9 P4 io VDD
+pin 10 P5 io VDD
+pin 11 P6 io VDD
+pin 12 P7 io VDD
+pin 13 INT drain 6V
+pin 14 SCL in VDD
+pin 15 SDA io VDD
+# A high port is only held by a current source: 30 to 300 uA in the datasheet of NXP, 30 to 310 uA in that of TI. A low one takes 10 mA or more.
+need weak P0 310uA
+need weak P1 310uA
+need weak P2 310uA
+need weak P3 310uA
+need weak P4 310uA
+need weak P5 310uA
+need weak P6 310uA
+need weak P7 310uA
+need capacitor VDD 100nF 1uF
+need pull_up SDA 1k 10k
+need partner SDA
+need partner SCL
+need pull_up SCL 1k 10k
+signal sda SDA
+signal scl SCL
+
+# datasheet: https://www.ti.com/cn/lit/gpn/ina219
+# A measuring resistor is small, so its line ends with exact.
+# kicad INA219AxDCN
+chip ina219
+pin 4 VS power 3V 5.5V 1mA
+pin 3 GND ground
+pin 1 IN+ in any 26V 0V
+pin 2 IN- in any 26V 0V
+pin 5 SCL in VS 6V
+pin 6 SDA io VS 6V
+pin 7 A0 in VS 6V
+pin 8 A1 in VS 6V
+need capacitor VS 100nF 1uF
+need shunt IN+ IN-
+need pull_up SDA 1k 10k
+need partner SDA
+need partner SCL
+need pull_up SCL 1k 10k
+signal sda SDA
+signal scl SCL
+
+# datasheet: https://ti.com/lit/pdf/SBAS563 (the ADS1115-Q1)
+# kicad ADS1115IDGS
+chip ads1115
+pin 8 VDD power 2V 5.5V 300uA
+pin 3 GND ground
+pin 1 ADDR in VDD 5.5V
+pin 2 ALERT/RDY drain 5.5V
+pin 4 AIN0 open
+pin 5 AIN1 open
+pin 6 AIN2 open
+pin 7 AIN3 open
+pin 9 SDA io VDD 5.5V
+pin 10 SCL in VDD 5.5V
+need capacitor VDD 100nF 1uF
+need pull_up SDA 1k 10k
+need partner SDA
+need partner SCL
+need pull_up SCL 1k 10k
+signal any ADDR
+need read AIN0 VDD
+need read AIN1 VDD
+need read AIN2 VDD
+need read AIN3 VDD
+signal sda SDA
+signal scl SCL
+
+# datasheet: https://courses.grainger.illinois.edu/PHYS523/fa2024/code/mcp4725.pdf
+# kicad MCP4725xxx-xCH
+chip mcp4725
+pin 3 VDD power 2.7V 5.5V 400uA
+pin 2 VSS ground
+pin 1 VOUT out VDD
+pin 4 SDA io VDD
+pin 5 SCL in VDD
+pin 6 A0 in VDD auto 80%
+need capacitor VDD 100nF 10uF
+need pull_up SDA 1k 10k
+need partner SDA
+need partner SCL
+need pull_up SCL 1k 10k
+signal sda SDA
+signal scl SCL
+
+# datasheet: supply voltage only, Winbond W25Q32JV. The current and the input level of 70% are estimates.
+# IO2 and IO3 go to the supply when they are not used.
+# kicad W25Q32JVSS
+chip w25q32jvss
+pin 8 VCC power 2.7V 3.6V 25mA
+pin 4 GND ground
+pin 1 CS in VCC
+pin 2 DO(IO1) io VCC
+pin 3 IO2 in VCC
+pin 5 DI(IO0) io VCC
+pin 6 CLK in VCC
+pin 7 IO3 in VCC
+need capacitor VCC 100nF 1uF
+need partner CS
+need partner DI(IO0)
+need partner DO(IO1)
+need partner CLK
+signal mosi DI(IO0)
+signal miso DO(IO1)
+signal sck CLK
+
+# datasheet: https://cache.nxp.com/docs/en/data-sheet/LM75B.pdf
+# kicad LM75B
+chip lm75b
+pin 8 +Vs power 2.8V 5.5V 300uA
+pin 4 GND ground
+pin 1 SDA io +Vs
+pin 2 SCL in +Vs
+pin 3 O.S. drain 6V
+pin 5 A2 in +Vs
+pin 6 A1 in +Vs
+pin 7 A0 in +Vs
+need capacitor +Vs 100nF 1uF
+need pull_up SDA 1k 10k
+need partner SDA
+need partner SCL
+need pull_up SCL 1k 10k
+signal sda SDA
+signal scl SCL
+
+# datasheet: https://www.ti.com/lit/gpn/tmp102
+# kicad TMP102xxDRL
+chip tmp102
+pin 5 V+ power 1.4V 3.6V 10uA
+pin 2 GND ground
+pin 1 SCL in V+ 3.6V
+pin 3 ALERT drain 3.6V
+pin 4 ADD0 in V+ 3.6V
+pin 6 SDA io V+ 3.6V
+need capacitor V+ 10nF 1uF
+need pull_up SDA 1k 10k
+need partner SDA
+need partner SCL
+need pull_up SCL 1k 10k
+signal any ADD0
+signal sda SDA
+signal scl SCL
+
+# datasheet: https://www.analog.com/media/en/knowledge-bundles/ds3231m.md
+# VBAT goes to a battery, or to ground without one.
+# kicad DS3231M
+chip ds3231m
+pin 2 VCC power 2.3V 5.5V 300uA
+pin 5 GND ground
+pin 6 GND ground
+pin 7 GND ground
+pin 8 GND ground
+pin 9 GND ground
+pin 10 GND ground
+pin 11 GND ground
+pin 12 GND ground
+pin 13 GND ground
+pin 1 32KHZ drain 5.5V
+pin 3 INT/SQW drain 5.5V
+pin 4 RST open
+pin 14 VBAT passive
+pin 15 SDA io VCC
+pin 16 SCL in VCC
+need capacitor VCC 100nF 1uF
+need pull_up SDA 1k 10k
+need partner SDA
+need partner SCL
+need pull_up SCL 1k 10k
+signal sda SDA
+signal scl SCL
+
+# datasheet: https://www.ti.com/lit/pdf/SLOS346
+# Current: 17 mA for itself, and the rest for a bus with end resistors. Rs goes to ground, straight or through 10k to 100k.
+# kicad SN65HVD230
+chip sn65hvd230
+pin 3 VCC power 3V 3.6V 60mA
+pin 2 GND ground
+pin 1 D in VCC auto 2V
+pin 4 R out VCC
+pin 5 Vref open
+pin 6 CANL passive
+pin 7 CANH passive
+pin 8 Rs in VCC
+need capacitor VCC 100nF 1uF
+need partner D
+need partner R
+need partner CANH
+need partner CANL
+need alone CANH
+need alone CANL
+need end CANH CANL 50R 200R
+
+# datasheet: https://users.ece.utexas.edu/~valvano/Datasheets/drv8833.pdf
+# Not counted: the current of the motors, up to 1.5 A for each. AISEN and BISEN go to ground, straight or through a small resistor.
+# kicad DRV8833PWP
+chip drv8833
+pin 12 VM power 2.7V 10.8V 3mA
+pin 13 GND ground
+pin 17 GND ground
+pin 1 SLEEP in any 5.75V 2.5V
+pin 2 AOUT1 out VM
+pin 3 AISEN passive
+pin 4 AOUT2 out VM
+pin 5 BOUT2 out VM
+pin 6 BISEN passive
+pin 7 BOUT1 out VM
+pin 8 FAULT drain 7V
+pin 9 BIN1 in any 5.75V 2V
+pin 10 BIN2 in any 5.75V 2V
+pin 11 VCP passive
+pin 14 VINT open
+pin 15 AIN2 in any 5.75V 2V
+pin 16 AIN1 in any 5.75V 2V
+need capacitor VM 10uF 100uF
+need capacitor VINT 2.2uF 2.2uF
+need capacitor VCP 10nF 10nF VM
+need alone VINT
+need alone VCP
+# Both bridges as one, for twice the current. Both halves then have to do the same.
+when BOUT1 joined AOUT1
+be 7 BOUT1 open
+be 5 BOUT2 open
+need same BOUT2 AOUT2
+need same BIN1 AIN1
+need same BIN2 AIN2
+need capacitor VM 10uF 100uF
+need capacitor VINT 2.2uF 2.2uF
+need capacitor VCP 10nF 10nF VM
+need alone VINT
+need alone VCP
+# The same, where only the second outputs are joined, so that the first ones are missed.
+when BOUT2 joined AOUT2
+be 7 BOUT1 open
+be 5 BOUT2 open
+need same BOUT1 AOUT1
+need same BIN1 AIN1
+need same BIN2 AIN2
+need capacitor VM 10uF 100uF
+need capacitor VINT 2.2uF 2.2uF
+need capacitor VCP 10nF 10nF VM
+need alone VINT
+need alone VCP
+
+# datasheet: https://fpga.mit.edu/6205/_static/F24/default_files/mcp3008_datasheet.pdf
+# The current of Vref is an estimate.
+# kicad MCP3008
+chip mcp3008
+pin 16 Vdd power 2.7V 5.5V 550uA
+pin 15 Vref power 250mV 5.5V 150uA
+pin 14 AGND ground
+pin 9 DGND ground
+pin 1 CH0 open
+pin 2 CH1 open
+pin 3 CH2 open
+pin 4 CH3 open
+pin 5 CH4 open
+pin 6 CH5 open
+pin 7 CH6 open
+pin 8 CH7 open
+pin 10 CS/SHDN in Vdd
+pin 11 Din in Vdd
+pin 12 Dout out Vdd
+pin 13 CLK in Vdd
+need capacitor Vdd 1uF 10uF
+need read CH0 Vdd
+need read CH1 Vdd
+need read CH2 Vdd
+need read CH3 Vdd
+need read CH4 Vdd
+need read CH5 Vdd
+need read CH6 Vdd
+need read CH7 Vdd
+need partner CS/SHDN
+need partner Din
+need partner Dout
+need partner CLK
+signal mosi Din
+signal miso Dout
+signal sck CLK

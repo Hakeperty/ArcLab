@@ -1,0 +1,59 @@
+# Other names for the chips in parts.txt: the order numbers that shops, people and models use. A line: other name, name in parts.txt.
+# Upper and lower case do not matter. The whole name has to match: 2N7002DW, for example, is another part with other pins.
+#
+# An alias has the same pin numbers with the same functions, and the same limits as far as the checker uses them. The package may differ, as with
+# NE555P. Checked on December 31, 2026: JLCPCB lists each order number in a package that the datasheet shows with the same pins. Names that are only the beginning of an order number, such as SHT30-DIS-B or LM75BD, are in it with their endings. `python3 tests/check_aliases.py` tests this file.
+#
+# Left out on purpose, because they are no other name for the same thing:
+# DS3231MZ (8 pins, DS3231M has 16), W25Q32JVSSIM (its /HOLD works, that of the IQ is always off), INA219AID (other pin order than DCN), PCF8574TS (20 pins),
+# 2N7002DW (two MOSFETs, 6 pins). IRLML2202, 2N7002DK and USB16-C, which a model wrote, were not found at any maker or shop.
+
+# TI, one datasheet with one pin table for D and P.
+NE555P ne555d
+NE555DR ne555d
+# TI, DGS is the 10-pin package of parts.txt. R is the reel.
+ADS1115IDGS ads1115
+ADS1115IDGSR ads1115
+# Winbond, SS is the 8-pin package and IQ the version with quad mode always on.
+W25Q32JVSSIQ w25q32jvss
+# Sensirion, one datasheet for SHT30, SHT31 and SHT35. They differ in accuracy. B is the package.
+SHT30-DIS sht31-dis
+SHT30-DIS-B sht31-dis
+SHT31-DIS-B sht31-dis
+SHT35-DIS sht31-dis
+SHT35-DIS-B sht31-dis
+# Espressif, N4 and N8 are the size of the memory.
+ESP32-WROOM-32E-N4 esp32-wroom-32e
+ESP32-WROOM-32E-N8 esp32-wroom-32e
+ESP32-WROOM-32-N4 esp32-wroom-32
+# Two USB-C sockets with 16 pins.
+USB4105-GF-A usb-c-16p
+TYPE-C-31-M-12 usb-c-16p
+# Package, temperature and reel only.
+ATTINY85-20SU attiny85-20s
+ATTINY85-20SUR attiny85-20s
+ATMEGA328P-AU atmega328p-a
+ATMEGA328P-AUR atmega328p-a
+AP2112K-3.3TRG1 ap2112k-3.3
+MCP73831T-2ACI/OT mcp73831-2-ot
+24LC256-I/SN 24lc256
+24LC256T-I/SN 24lc256
+MCP23017-E/SO mcp23017
+MCP23017T-E/SO mcp23017
+MCP3008-I/SL mcp3008
+MCP3008T-I/SL mcp3008
+MCP4725A0T-E/CH mcp4725
+74HC595D 74hc595
+SN74HC595DR 74hc595
+ULN2003ADR uln2003a
+DRV8833PWPR drv8833
+INA219AIDCNR ina219
+INA219BIDCNR ina219
+TMP102AIDRLR tmp102
+SN65HVD230DR sn65hvd230
+MAX3485ESA max3485
+MAX3485ESA+T max3485
+MAX3485EESA+T max3485
+PCF8574T/3,518 pcf8574
+LM75BD lm75b
+2N7002,215 2n7002

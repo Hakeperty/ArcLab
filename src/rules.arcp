@@ -1,0 +1,347 @@
+// The rules about pins. Each one says in its contract what is true of ALL pins when it finds nothing: "no new issue" is a proof about the
+// table that it was given, not only a loop that looked.
+use "table.arcp";
+
+// Every pin is in a net, or is marked as not connected, and never both.
+fn check_settled(pins: [Pin], n: u64, mut issues: [Issue], count: u64) -> (r: u64)
+  requires n <= pins.len and n <= 100_000 and count <= 100_000_000
+  ensures count <= r and r <= count + n
+  ensures r == count implies forall i in 0..n: pins[i].role == OPEN or pins[i].role == LEAVE or ((pins[i].net != NONE) == (not pins[i].free))
+{
+  let mut c = count;
+  let mut k: u64 = 0;
+  while k < n
+    invariant k <= n and count <= c and c <= count + k
+    invariant c == count implies forall i in 0..k: pins[i].role == OPEN or pins[i].role == LEAVE or ((pins[i].net != NONE) == (not pins[i].free))
+    decreases n - k
+  {
+    if pins[k].role != OPEN and pins[k].role != LEAVE {
+      if pins[k].net == NONE and not pins[k].free { c = add_issue(mut issues, c, 20, k, NONE, 0, 0); }
+      else if pins[k].net != NONE and pins[k].free { c = add_issue(mut issues, c, 21, k, NONE, 0, 0); }
+    }
+    k += 1;
+  }
+  return c;
+}
+
+// Is one of these a charger, and the other the battery that it charges? A lithium-ion cell has 3.6 V or more printed on it. A supply below that is
+// a cell that must not get so much, or no battery at all.
+fn charged(a: Pin, b: Pin) -> (r: bool) = (a.battery == CHARGER and b.battery == FROM_OUTSIDE and 3_600 <= b.high and b.high <= a.high) or (b.battery == CHARGER and a.battery == FROM_OUTSIDE and 3_600 <= a.high and a.high <= b.high);
+
+// No two power sources feed the same net, other than a charger and its battery.
+fn check_one_source(pins: [Pin], n: u64, mut issues: [Issue], count: u64) -> (r: u64)
+  requires n <= pins.len and n <= 5_000 and count <= 100_000_000
+  ensures count <= r and r <= count + n
+  ensures r == count implies forall i in 0..n, j in 0..n: (i < j and pins[i].role == SOURCE and pins[j].role == SOURCE and pins[i].net != NONE and not ((pins[i].battery == CHARGER and pins[j].battery == FROM_OUTSIDE and 3_600 <= pins[j].high and pins[j].high <= pins[i].high) or (pins[j].battery == CHARGER and pins[i].battery == FROM_OUTSIDE and 3_600 <= pins[i].high and pins[i].high <= pins[j].high))) implies pins[i].net != pins[j].net
+{
+  let mut c = count;
+  let mut k: u64 = 0;
+  while k < n
+    invariant k <= n and count <= c and c <= count + k
+    invariant c == count implies forall i in 0..n, j in 0..k: (i < j and pins[i].role == SOURCE and pins[j].role == SOURCE and pins[i].net != NONE and not ((pins[i].battery == CHARGER and pins[j].battery == FROM_OUTSIDE and 3_600 <= pins[j].high and pins[j].high <= pins[i].high) or (pins[j].battery == CHARGER and pins[i].battery == FROM_OUTSIDE and 3_600 <= pins[i].high and pins[i].high <= pins[j].high))) implies pins[i].net != pins[j].net
+    decreases n - k
+  {
+    let other = source_before(pins, k);
+    if other < k { c = add_issue(mut issues, c, 22, k, other, 0, 0); }
+    k += 1;
+  }
+  return c;
+}
+
+// The first source in front of source k that feeds the same net and may not, or k.
+fn source_before(pins: [Pin], k: u64) -> (r: u64)
+  requires k < pins.len
+  ensures r <= k
+  ensures (r == k and pins[k].role == SOURCE and pins[k].net != NONE) implies forall i in 0..k: pins[i].role != SOURCE or pins[i].net != pins[k].net or ((pins[i].battery == CHARGER and pins[k].battery == FROM_OUTSIDE and 3_600 <= pins[k].high and pins[k].high <= pins[i].high) or (pins[k].battery == CHARGER and pins[i].battery == FROM_OUTSIDE and 3_600 <= pins[i].high and pins[i].high <= pins[k].high))
+{
+  if pins[k].role != SOURCE or pins[k].net == NONE { return k; }
+  let mut i: u64 = 0;
+  while i < k and not (pins[i].role == SOURCE and pins[i].net == pins[k].net and not charged(pins[i], pins[k]))
+    invariant i <= k
+    invariant forall j in 0..i: pins[j].role != SOURCE or pins[j].net != pins[k].net or ((pins[j].battery == CHARGER and pins[k].battery == FROM_OUTSIDE and 3_600 <= pins[k].high and pins[k].high <= pins[j].high) or (pins[k].battery == CHARGER and pins[j].battery == FROM_OUTSIDE and 3_600 <= pins[j].high and pins[j].high <= pins[k].high))
+    decreases k - i
+  {
+    i += 1;
+  }
+  return i;
+}
+
+// The first pin in front of k that has this role and the same net, or k. Pin k has to have the role too.
+fn same_net_before(pins: [Pin], k: u64, role: u64) -> (r: u64)
+  requires k < pins.len
+  ensures r <= k
+  ensures r < k implies (pins[r].role == role and pins[k].role == role and pins[r].net == pins[k].net and pins[k].net != NONE)
+  ensures (r == k and pins[k].role == role and pins[k].net != NONE) implies forall i in 0..k: pins[i].role != role or pins[i].net != pins[k].net
+{
+  if pins[k].role != role or pins[k].net == NONE { return k; }
+  let mut i: u64 = 0;
+  while i < k and not (pins[i].role == role and pins[i].net == pins[k].net)
+    invariant i <= k
+    invariant forall j in 0..i: pins[j].role != role or pins[j].net != pins[k].net
+    decreases k - i
+  {
+    i += 1;
+  }
+  return i;
+}
+
+// No two outputs push against each other on one net.
+fn check_one_output(pins: [Pin], n: u64, mut issues: [Issue], count: u64) -> (r: u64)
+  requires n <= pins.len and n <= 5_000 and count <= 100_000_000
+  ensures count <= r and r <= count + n
+  ensures r == count implies forall i in 0..n, j in 0..n: (i < j and pins[i].role == OUT and pins[j].role == OUT and pins[i].net != NONE) implies pins[i].net != pins[j].net
+{
+  let mut c = count;
+  let mut k: u64 = 0;
+  while k < n
+    invariant k <= n and count <= c and c <= count + k
+    invariant c == count implies forall i in 0..n, j in 0..k: (i < j and pins[i].role == OUT and pins[j].role == OUT and pins[i].net != NONE) implies pins[i].net != pins[j].net
+    decreases n - k
+  {
+    let other = same_net_before(pins, k, OUT);
+    if other < k { c = add_issue(mut issues, c, 23, k, other, 0, 0); }
+    k += 1;
+  }
+  return c;
+}
+
+// Every ground pin is in the ground net, and no source, output or controller pin is.
+fn check_ground(pins: [Pin], n: u64, ground: u64, mut issues: [Issue], count: u64) -> (r: u64)
+  requires n <= pins.len and n <= 100_000 and count <= 100_000_000
+  ensures count <= r and r <= count + n
+  ensures r == count implies forall i in 0..n: pins[i].role == GROUND implies (pins[i].net == ground and ground != NONE)
+  ensures r == count implies forall i in 0..n: ((pins[i].role == SOURCE or pins[i].role == OUT or pins[i].role == IO) and ground != NONE) implies pins[i].net != ground
+{
+  let mut c = count;
+  let mut k: u64 = 0;
+  while k < n
+    invariant k <= n and count <= c and c <= count + k
+    invariant c == count implies forall i in 0..k: pins[i].role == GROUND implies (pins[i].net == ground and ground != NONE)
+    invariant c == count implies forall i in 0..k: ((pins[i].role == SOURCE or pins[i].role == OUT or pins[i].role == IO) and ground != NONE) implies pins[i].net != ground
+    decreases n - k
+  {
+    if pins[k].role == GROUND {
+      if ground == NONE or pins[k].net != ground { c = add_issue(mut issues, c, 24, k, NONE, 0, 0); }
+    } else if pins[k].role == SOURCE or pins[k].role == OUT or pins[k].role == IO {
+      if ground != NONE and pins[k].net == ground { c = add_issue(mut issues, c, 25, k, NONE, 0, 0); }
+    }
+    k += 1;
+  }
+  return c;
+}
+
+// Every power pin gets a voltage that is known, and that it is made for.
+fn check_power(pins: [Pin], n: u64, mut issues: [Issue], count: u64) -> (r: u64)
+  requires n <= pins.len and n <= 100_000 and count <= 100_000_000
+  ensures count <= r and r <= count + n
+  ensures r == count implies forall i in 0..n: pins[i].role == POWER implies (pins[i].fed and pins[i].net != NONE and pins[i].volt >= 0 and pins[i].low <= pins[i].volt and pins[i].volt <= pins[i].high)
+{
+  let mut c = count;
+  let mut k: u64 = 0;
+  while k < n
+    invariant k <= n and count <= c and c <= count + k
+    invariant c == count implies forall i in 0..k: pins[i].role == POWER implies (pins[i].fed and pins[i].net != NONE and pins[i].volt >= 0 and pins[i].low <= pins[i].volt and pins[i].volt <= pins[i].high)
+    decreases n - k
+  {
+    if pins[k].role == POWER {
+      if not pins[k].fed or pins[k].net == NONE or pins[k].volt < 0 { c = add_issue(mut issues, c, 30, k, NONE, pins[k].low, pins[k].high); }
+      else if pins[k].volt < pins[k].low or pins[k].volt > pins[k].high { c = add_issue(mut issues, c, 31, k, NONE, pins[k].low, pins[k].high); }
+    }
+    k += 1;
+  }
+  return c;
+}
+
+// No logic pin gets more than it survives, and every input is driven, with enough voltage for a 1 where that is known.
+fn check_logic(pins: [Pin], n: u64, mut issues: [Issue], count: u64) -> (r: u64)
+  requires n <= pins.len and n <= 100_000 and count <= 100_000_000
+  ensures count <= r and r <= count + n
+  ensures r == count implies forall i in 0..n: (OUT <= pins[i].role and pins[i].role <= DRAIN and pins[i].net != NONE) implies pins[i].volt <= pins[i].high
+  ensures r == count implies forall i in 0..n: pins[i].role == IN implies (pins[i].net != NONE and pins[i].drive != -1)
+  ensures r == count implies forall i in 0..n: ((pins[i].role == IN or pins[i].role == IO) and pins[i].net != NONE and pins[i].drive >= 0) implies pins[i].drive >= pins[i].low
+{
+  let mut c = count;
+  let mut k: u64 = 0;
+  while k < n
+    invariant k <= n and count <= c and c <= count + k
+    invariant c == count implies forall i in 0..k: (OUT <= pins[i].role and pins[i].role <= DRAIN and pins[i].net != NONE) implies pins[i].volt <= pins[i].high
+    invariant c == count implies forall i in 0..k: pins[i].role == IN implies (pins[i].net != NONE and pins[i].drive != -1)
+    invariant c == count implies forall i in 0..k: ((pins[i].role == IN or pins[i].role == IO) and pins[i].net != NONE and pins[i].drive >= 0) implies pins[i].drive >= pins[i].low
+    decreases n - k
+  {
+    let p = pins[k];
+    if p.role == IN and (p.net == NONE or p.drive == -1) { c = add_issue(mut issues, c, 32, k, NONE, 0, 0); }
+    else if OUT <= p.role and p.role <= DRAIN and p.net != NONE {
+      if p.volt > p.high { c = add_issue(mut issues, c, 33, k, NONE, p.volt, p.high); }
+      else if (p.role == IN or p.role == IO) and p.drive >= 0 and p.drive < p.low { c = add_issue(mut issues, c, 34, k, NONE, p.drive, p.low); }
+    }
+    k += 1;
+  }
+  return c;
+}
+
+// Every quantity in the list is inside its limits, other than soft ones.
+fn check_limits(limits: [Limit], n: u64, mut issues: [Issue], count: u64) -> (r: u64)
+  requires n <= limits.len and n <= 100_000 and count <= 100_000_000
+  ensures count <= r and r <= count + n
+  ensures r == count implies forall i in 0..n: limits[i].soft or (limits[i].low <= limits[i].have and limits[i].have <= limits[i].high)
+{
+  let mut c = count;
+  let mut k: u64 = 0;
+  while k < n
+    invariant k <= n and count <= c and c <= count + k
+    invariant c == count implies forall i in 0..k: limits[i].soft or (limits[i].low <= limits[i].have and limits[i].have <= limits[i].high)
+    decreases n - k
+  {
+    let m = limits[k];
+    if m.soft { }
+    else if m.have < m.low { c = add_issue(mut issues, c, m.code, m.a, m.b, m.have, m.low); }
+    else if m.have > m.high { c = add_issue(mut issues, c, m.code, m.a, m.b, m.have, m.high); }
+    k += 1;
+  }
+  return c;
+}
+
+// The same for the soft ones. What is found here is a warning.
+fn check_soft(limits: [Limit], n: u64, mut issues: [Issue], count: u64) -> (r: u64)
+  requires n <= limits.len and n <= 100_000 and count <= 100_000_000
+  ensures count <= r and r <= count + n
+  ensures r == count implies forall i in 0..n: not limits[i].soft or (limits[i].low <= limits[i].have and limits[i].have <= limits[i].high)
+{
+  let mut c = count;
+  let mut k: u64 = 0;
+  while k < n
+    invariant k <= n and count <= c and c <= count + k
+    invariant c == count implies forall i in 0..k: not limits[i].soft or (limits[i].low <= limits[i].have and limits[i].have <= limits[i].high)
+    decreases n - k
+  {
+    let m = limits[k];
+    if not m.soft { }
+    else if m.have < m.low { c = add_issue(mut issues, c, m.code, m.a, m.b, m.have, m.low); }
+    else if m.have > m.high { c = add_issue(mut issues, c, m.code, m.a, m.b, m.have, m.high); }
+    k += 1;
+  }
+  return c;
+}
+
+// Resistors, capacitors and the like have all pins in use, and so have the outputs of power sources.
+fn check_used(pins: [Pin], n: u64, mut issues: [Issue], count: u64) -> (r: u64)
+  requires n <= pins.len and n <= 100_000 and count <= 100_000_000
+  ensures count <= r and r <= count + n
+  ensures r == count implies forall i in 0..n: (pins[i].role == PASSIVE or pins[i].role == SOURCE) implies not pins[i].free
+{
+  let mut c = count;
+  let mut k: u64 = 0;
+  while k < n
+    invariant k <= n and count <= c and c <= count + k
+    invariant c == count implies forall i in 0..k: (pins[i].role == PASSIVE or pins[i].role == SOURCE) implies not pins[i].free
+    decreases n - k
+  {
+    if (pins[k].role == PASSIVE or pins[k].role == SOURCE) and pins[k].free { c = add_issue(mut issues, c, 29, k, NONE, 0, 0); }
+    k += 1;
+  }
+  return c;
+}
+
+// A pin that the maker of the chip keeps for itself is in no net.
+fn check_left(pins: [Pin], n: u64, mut issues: [Issue], count: u64) -> (r: u64)
+  requires n <= pins.len and n <= 100_000 and count <= 100_000_000
+  ensures count <= r and r <= count + n
+  ensures r == count implies forall i in 0..n: pins[i].role == LEAVE implies pins[i].net == NONE
+{
+  let mut c = count;
+  let mut k: u64 = 0;
+  while k < n
+    invariant k <= n and count <= c and c <= count + k
+    invariant c == count implies forall i in 0..k: pins[i].role == LEAVE implies pins[i].net == NONE
+    decreases n - k
+  {
+    if pins[k].role == LEAVE and pins[k].net != NONE { c = add_issue(mut issues, c, 49, k, NONE, 0, 0); }
+    k += 1;
+  }
+  return c;
+}
+
+// No output, controller pin or switch is tied straight to a power source.
+fn check_ties(pins: [Pin], n: u64, mut issues: [Issue], count: u64) -> (r: u64)
+  requires n <= pins.len and n <= 100_000 and count <= 100_000_000
+  ensures count <= r and r <= count + n
+  ensures r == count implies forall i in 0..n: (pins[i].role == OUT or pins[i].role == IO or pins[i].role == DRAIN) implies not pins[i].fed
+{
+  let mut c = count;
+  let mut k: u64 = 0;
+  while k < n
+    invariant k <= n and count <= c and c <= count + k
+    invariant c == count implies forall i in 0..k: (pins[i].role == OUT or pins[i].role == IO or pins[i].role == DRAIN) implies not pins[i].fed
+    decreases n - k
+  {
+    if (pins[k].role == OUT or pins[k].role == IO or pins[k].role == DRAIN) and pins[k].fed { c = add_issue(mut issues, c, 35, k, NONE, 0, 0); }
+    k += 1;
+  }
+  return c;
+}
+
+// A pin that carries a signal of its own.
+fn is_signal(role: u64) -> (r: bool) = role == PASSIVE or (OUT <= role and role <= DRAIN);
+
+// No two signal pins of one part are joined, other than inputs, pins that only pull down and address pins. Joined to ground or a supply is
+// another matter.
+fn check_same_part(pins: [Pin], n: u64, ground: u64, mut issues: [Issue], count: u64) -> (r: u64)
+  requires n <= pins.len and n <= 5_000 and count <= 100_000_000
+  ensures count <= r and r <= count + n
+{
+  let mut c = count;
+  let mut k: u64 = 0;
+  while k < n
+    invariant k <= n and count <= c and c <= count + k
+    decreases n - k
+  {
+    if is_signal(pins[k].role) and pins[k].net != NONE and pins[k].net != ground and not pins[k].fed {
+      let other = same_part_before(pins, k);
+      if other < k { c = add_issue(mut issues, c, 36, k, other, 0, 0); }
+    }
+    k += 1;
+  }
+  return c;
+}
+
+// The first signal pin in front of k that is of the same part and in the same net, where not both are inputs or pins that only pull down, or k.
+fn same_part_before(pins: [Pin], k: u64) -> (r: u64)
+  requires k < pins.len
+  ensures r <= k
+  ensures r < k implies (pins[r].part == pins[k].part and pins[r].net == pins[k].net)
+  ensures r == k implies forall i in 0..k: pins[i].part != pins[k].part or pins[i].net != pins[k].net or (pins[i].role != PASSIVE and (pins[i].role < OUT or pins[i].role > DRAIN)) or ((pins[i].role == IN or pins[i].role == DRAIN) and (pins[k].role == IN or pins[k].role == DRAIN)) or pins[i].signal == ANY_SIGNAL or pins[k].signal == ANY_SIGNAL
+{
+  let mut i: u64 = 0;
+  while i < k and not (pins[i].part == pins[k].part and pins[i].net == pins[k].net and is_signal(pins[i].role) and not ((pins[i].role == IN or pins[i].role == DRAIN) and (pins[k].role == IN or pins[k].role == DRAIN)) and pins[i].signal != ANY_SIGNAL and pins[k].signal != ANY_SIGNAL)
+    invariant i <= k
+    invariant forall j in 0..i: pins[j].part != pins[k].part or pins[j].net != pins[k].net or (pins[j].role != PASSIVE and (pins[j].role < OUT or pins[j].role > DRAIN)) or ((pins[j].role == IN or pins[j].role == DRAIN) and (pins[k].role == IN or pins[k].role == DRAIN)) or pins[j].signal == ANY_SIGNAL or pins[k].signal == ANY_SIGNAL
+    decreases k - i
+  {
+    i += 1;
+  }
+  return i;
+}
+
+// Every connector pin bears the name of its net and is in use, and every chip pin is the one that the name of its net asks for.
+fn check_names(pins: [Pin], n: u64, mut issues: [Issue], count: u64) -> (r: u64)
+  requires n <= pins.len and n <= 100_000 and count <= 100_000_000
+  ensures count <= r and r <= count + n
+  ensures r == count implies forall i in 0..n: pins[i].role == OUTSIDE implies (pins[i].agrees and not pins[i].free)
+  ensures r == count implies forall i in 0..n: pins[i].claim == 0 or pins[i].claim == pins[i].signal
+{
+  let mut c = count;
+  let mut k: u64 = 0;
+  while k < n
+    invariant k <= n and count <= c and c <= count + k
+    invariant c == count implies forall i in 0..k: pins[i].role == OUTSIDE implies (pins[i].agrees and not pins[i].free)
+    invariant c == count implies forall i in 0..k: pins[i].claim == 0 or pins[i].claim == pins[i].signal
+    decreases n - k
+  {
+    if pins[k].role == OUTSIDE and pins[k].free { c = add_issue(mut issues, c, 37, k, NONE, 0, 0); }
+    else if pins[k].role == OUTSIDE and not pins[k].agrees { c = add_issue(mut issues, c, 38, k, pins[k].net, 0, 0); }
+    else if pins[k].claim != 0 and pins[k].claim != pins[k].signal { c = add_issue(mut issues, c, 39, k, pins[k].net, 0, 0); }
+    k += 1;
+  }
+  return c;
+}

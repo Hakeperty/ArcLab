@@ -1,0 +1,2592 @@
+// Works out what the nets carry: voltages, currents, heat, and what every chip needs around it. The results go in the tables, and the rules
+// in rules.arcp look at them.
+// Proven here: nothing leaves its range, for any design. Tested, not proven: that the tables say the right thing about the circuit.
+use "table.arcp";
+use "sums.arcp";
+use "names.arcp";
+use "words.arcp";
+
+const MOST = 1_000_000_000_000;
+
+fn net_or_none(pins: [Pin], i: u64, nets: u64) -> (r: u64)
+  ensures r < nets or r == NONE
+{
+  if i < pins.len and pins[i].net < nets { return pins[i].net; }
+  return NONE;
+}
+
+fn add_limit(mut limits: [Limit], mut size: [u64; 12], code: u64, a: u64, b: u64, have: i64, low: i64, high: i64)
+  requires fits(size) and limits.len == MAX_LIMITS
+  ensures fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[WANTS] == old(size)[WANTS] and size[GROUND_NET] == old(size)[GROUND_NET]
+{
+  if size[LIMITS] < MAX_LIMITS {
+    limits[size[LIMITS]] = Limit { code: code, a: a, b: b, have: have, low: low, high: high, soft: false };
+    size[LIMITS] += 1;
+  }
+}
+
+// The same for a rule that right boards may break, when `soft` is true.
+fn add_soft(mut limits: [Limit], mut size: [u64; 12], code: u64, a: u64, b: u64, have: i64, low: i64, high: i64, soft: bool)
+  requires fits(size) and limits.len == MAX_LIMITS
+  ensures fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[WANTS] == old(size)[WANTS] and size[GROUND_NET] == old(size)[GROUND_NET]
+{
+  if size[LIMITS] < MAX_LIMITS {
+    limits[size[LIMITS]] = Limit { code: code, a: a, b: b, have: have, low: low, high: high, soft: soft and TWO_LEVELS };
+    size[LIMITS] += 1;
+  }
+}
+
+// Does something in this net drive it by itself: an output, a controller pin or a switch? An input of the part `me` counts too, because a
+// switch cannot feed its own gate.
+fn is_pushed(pins: [Pin], p: u64, net: u64, me: u64) -> (r: bool)
+  requires p <= pins.len
+{
+  let mut k: u64 = 0;
+  while k < p
+    invariant k <= p
+    decreases p - k
+  {
+    if pins[k].net == net and (pins[k].role == OUT or pins[k].role == IO or pins[k].role == DRAIN or pins[k].steady or (pins[k].role == IN and pins[k].part == me)) { return true; }
+    k += 1;
+  }
+  return false;
+}
+
+// One diode or switch: gives its net the voltage behind it, less what is lost on the way. When more diodes feed one net from sources of
+// their own, any of them may be the only one, so the lowest voltage and the lowest current count. What the part itself feeds is no such source.
+fn feed_one(mut nets: [Net], n: u64, pins: [Pin], p: u64, mut wants: [Want], k: u64)
+  requires n <= nets.len and p <= pins.len and k < wants.len
+{
+  let want = wants[k];
+  if want.kind == NEED_FEED and want.net < n and want.to < n and want.net != want.to {
+    let here = nets[want.net];
+    let there = nets[want.to];
+    if there.source < p and not here.ground and not there.ground {
+      let v = between(between(there.hard_high, 0, 60_000) - between(want.low, 0, 60_000), 0, 60_000);
+      if here.source == NONE {
+        if not is_pushed(pins, p, want.net, want.part) {
+          nets[want.net].hard_high = v;
+          nets[want.net].hard_low = v;
+          nets[want.net].drive = v;
+          nets[want.net].source = want.pin;
+          nets[want.net].amp = want.high;
+          wants[k].kind = NEED_FEEDING;
+        }
+      } else if here.source < p and pins[here.source].role != SOURCE and pins[there.source].part != want.part and want.low > 0 {
+        if v < here.hard_high { nets[want.net].hard_high = v; nets[want.net].hard_low = v; nets[want.net].drive = v; }
+        if want.high < here.amp { nets[want.net].amp = want.high; }
+        wants[k].kind = NEED_FEEDING;
+      }
+    }
+  }
+}
+
+// Supplies that reach a net through a diode or a switch, also when up to four of them stand behind each other.
+fn feed_through(mut nets: [Net], n: u64, pins: [Pin], p: u64, mut wants: [Want], w: u64)
+  requires n <= nets.len and p <= pins.len and w <= wants.len
+{
+  let mut round: u64 = 0;
+  while round < 4
+    invariant round <= 4
+    decreases 4 - round
+  {
+    let mut k: u64 = 0;
+    while k < w
+      invariant k <= w
+      decreases w - k
+    {
+      feed_one(mut nets, n, pins, p, mut wants, k);
+      k += 1;
+    }
+    round += 1;
+  }
+}
+
+// Does this diode or switch feed its net?
+fn is_feeding(wants: [Want], w: u64, pin: u64) -> (r: bool)
+  requires w <= wants.len
+{
+  let mut k: u64 = 0;
+  while k < w
+    invariant k <= w
+    decreases w - k
+  {
+    if wants[k].kind == NEED_FEEDING and wants[k].pin == pin { return true; }
+    k += 1;
+  }
+  return false;
+}
+
+// Behind a diode a chip gets nearly the whole voltage when it draws little, so it has to stand that as well.
+fn check_fed(nets: [Net], n: u64, pins: [Pin], p: u64, want: Want, mut limits: [Limit], mut size: [u64; 12])
+  requires n <= nets.len and p <= pins.len and fits(size) and limits.len == MAX_LIMITS
+  ensures fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[WANTS] == old(size)[WANTS] and size[GROUND_NET] == old(size)[GROUND_NET]
+{
+  if want.to < n and want.low > 0 {
+    let mut k: u64 = 0;
+    while k < p
+      invariant k <= p and fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[WANTS] == old(size)[WANTS] and size[GROUND_NET] == old(size)[GROUND_NET]
+      decreases p - k
+    {
+      if pins[k].net == want.net and pins[k].role == POWER { add_limit(mut limits, mut size, 33, k, NONE, nets[want.to].hard_high, 0, pins[k].high); }
+      k += 1;
+    }
+  }
+}
+
+// A pin that is joined to the supply of its chip needs nothing else around it.
+fn settle_joined(mut wants: [Want], w: u64)
+  requires w <= wants.len
+{
+  let mut k: u64 = 0;
+  while k < w
+    invariant k <= w
+    decreases w - k
+  {
+    if wants[k].kind == NEED_JOINED and wants[k].net == wants[k].to and wants[k].net != NONE {
+      let pin = wants[k].pin;
+      let mut i: u64 = 0;
+      while i < w
+        invariant i <= w
+        decreases w - i
+      {
+        if wants[i].pin == pin and (wants[i].kind == NEED_CAPACITOR or wants[i].kind == NEED_ALONE) { wants[i].kind = 0; }
+        i += 1;
+      }
+    }
+    k += 1;
+  }
+}
+
+// The voltages that sources and ground give, and then those of outputs, which are as high as the supply of their chip.
+fn hard_voltages(mut nets: [Net], n: u64, pins: [Pin], p: u64, ground: u64, mut wants: [Want], w: u64)
+  requires n <= nets.len and p <= pins.len and w <= wants.len
+{
+  if ground < n { nets[ground].ground = true; nets[ground].hard_high = 0; nets[ground].hard_low = 0; }
+  let mut k: u64 = 0;
+  while k < p
+    invariant k <= p
+    decreases p - k
+  {
+    let net = net_or_none(pins, k, n);
+    if net < n and pins[k].role == SOURCE and not nets[net].ground {
+      let own = between(pins[k].high, 0, 60_000);
+      // A battery has less than its charger gives, and may be there alone.
+      let v = if nets[net].source != NONE and nets[net].hard_high < own { between(nets[net].hard_high, 0, 60_000) } else { own };
+      nets[net].hard_high = v;
+      nets[net].hard_low = v;
+      nets[net].drive = v;
+      nets[net].source = k;
+      nets[net].amp = plus(nets[net].amp, pins[k].amp);
+    }
+    k += 1;
+  }
+  feed_through(mut nets, n, pins, p, mut wants, w);
+  k = 0;
+  while k < p
+    invariant k <= p
+    decreases p - k
+  {
+    let net = net_or_none(pins, k, n);
+    if net < n and nets[net].source == NONE and not nets[net].ground {
+      if pins[k].role == OUT or pins[k].role == IO or pins[k].steady {
+        let feed = net_or_none(pins, pins[k].domain, n);
+        if feed < n and nets[feed].source != NONE {
+          let v = nets[feed].hard_high;
+          if v > nets[net].hard_high { nets[net].hard_high = v; }
+          if nets[net].drive < 0 or v < nets[net].drive { nets[net].drive = v; }
+          nets[net].hard_low = 0;
+        }
+      } else if pins[k].role == DRAIN { nets[net].hard_low = 0; }
+    }
+    k += 1;
+  }
+}
+
+fn other_side(pins: [Pin], part: Part, net: u64, nets: u64) -> (r: u64)
+  ensures r < nets or r == NONE
+{
+  if part.many != 2 or part.first >= 1_000_000 { return NONE; }
+  let a = net_or_none(pins, part.first, nets);
+  let b = net_or_none(pins, part.first + 1, nets);
+  if a == net and b != net { return b; }
+  if b == net and a != net { return a; }
+  return NONE;
+}
+
+// What the resistors on a net pull it to: the mean of the voltages behind them, where a small resistor counts for more. -1 without a pull-up.
+fn pulled_to(nets: [Net], n: u64, pins: [Pin], parts: [Part], m: u64, net: u64) -> (r: i64)
+  requires n <= nets.len and m <= parts.len and m <= MAX_PARTS
+  ensures -1 <= r and r <= 60_000
+{
+  let mut total: i64 = 0;
+  let mut weight: i64 = 0;
+  let mut up = false;
+  let mut k: u64 = 0;
+  while k < m
+    invariant k <= m and 0 <= weight and weight <= 100_000_000_000 * k and 0 <= total and total <= 60_000 * 100_000_000_000 * k
+    decreases m - k
+  {
+    if parts[k].kind == RESISTOR and parts[k].value > 0 {
+      let far = other_side(pins, parts[k], net, n);
+      if far < n and (nets[far].source != NONE or nets[far].ground) {
+        let g = 100_000_000_000 / parts[k].value;
+        let v = between(nets[far].hard_high, 0, 60_000);
+        if nets[far].source != NONE { up = true; }
+        weight += g;
+        total += g * v;
+      }
+    }
+    k += 1;
+  }
+  if not up or weight == 0 { return -1; }
+  return between(total / weight, 0, 60_000);
+}
+
+// Is there something on this net of which we do not know what it does: a connector, or a resistor or chip pin that leads elsewhere?
+fn unknown_driver(nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], net: u64) -> (r: bool)
+  requires p <= pins.len and n <= nets.len
+{
+  let mut k: u64 = 0;
+  while k < p
+    invariant k <= p
+    decreases p - k
+  {
+    if pins[k].net == net {
+      if pins[k].role == OUTSIDE { return true; }
+      if pins[k].role == PASSIVE and pins[k].part < parts.len {
+        let part = parts[pins[k].part];
+        if part.kind == RESISTOR and other_side(pins, part, net, n) != NONE { return true; }
+        if part.kind == CHIP { return true; }
+      }
+    }
+    k += 1;
+  }
+  return false;
+}
+
+fn soft_voltages(mut nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], m: u64)
+  requires n <= nets.len and p <= pins.len and m <= parts.len and m <= MAX_PARTS
+{
+  let mut k: u64 = 0;
+  while k < n
+    invariant k <= n
+    decreases n - k
+  {
+    nets[k].high = nets[k].hard_high;
+    if nets[k].ground { nets[k].drive = -2; }
+    else if nets[k].source == NONE {
+      let soft = pulled_to(nets, n, pins, parts, m, k);
+      if soft > nets[k].high { nets[k].high = soft; }
+      if nets[k].drive < 0 {
+        nets[k].drive = soft;
+        if soft < 0 and unknown_driver(nets, n, pins, p, parts, k) { nets[k].drive = -2; }
+      }
+    }
+    k += 1;
+  }
+}
+
+// Can something in this net change its voltage: a pin of another chip that is no input, a connector or a button?
+fn stirs(pins: [Pin], p: u64, parts: [Part], net: u64, me: u64) -> (r: bool)
+  requires p <= pins.len
+{
+  let mut k: u64 = 0;
+  while k < p
+    invariant k <= p
+    decreases p - k
+  {
+    if pins[k].net == net and pins[k].part != me and pins[k].part < parts.len {
+      let kind = parts[pins[k].part].kind;
+      if kind == HEADER or kind == BUTTON or (kind == CHIP and pins[k].role != IN and (pins[k].role != OPEN or pins[k].steady)) { return true; }
+    }
+    k += 1;
+  }
+  return false;
+}
+
+// The same, also behind a resistor. A supply or ground does not change.
+fn moves(nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], net: u64, me: u64) -> (r: bool)
+  requires n <= nets.len and p <= pins.len
+{
+  if net >= n or is_rail(nets[net]) { return false; }
+  if stirs(pins, p, parts, net, me) { return true; }
+  let mut k: u64 = 0;
+  while k < parts.len
+    invariant k <= parts.len
+    decreases parts.len - k
+  {
+    if parts[k].kind == RESISTOR {
+      let far = other_side(pins, parts[k], net, n);
+      if far < n and not is_rail(nets[far]) and stirs(pins, p, parts, far, me) { return true; }
+    }
+    k += 1;
+  }
+  return false;
+}
+
+// Can a supply, an output or a connector bring this net to a high voltage, straight or behind a resistor?
+fn can_rise(nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], m: u64, net: u64) -> (r: bool)
+  requires n <= nets.len and p <= pins.len and m <= parts.len
+{
+  if net >= n { return false; }
+  if nets[net].source != NONE or drives(pins, p, net) { return true; }
+  let mut k: u64 = 0;
+  while k < m
+    invariant k <= m
+    decreases m - k
+  {
+    if parts[k].kind == RESISTOR {
+      let far = other_side(pins, parts[k], net, n);
+      if far < n and (nets[far].source != NONE or drives(pins, p, far)) { return true; }
+    }
+    k += 1;
+  }
+  return false;
+}
+
+// Does something change the voltage of this net, straight or through one resistor or capacitor?
+fn swings_near(nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], net: u64, me: u64) -> (r: bool)
+  requires n <= nets.len and p <= pins.len
+{
+  if net >= n or is_rail(nets[net]) { return false; }
+  if stirs(pins, p, parts, net, me) or has_steady(pins, p, net) { return true; }
+  let mut k: u64 = 0;
+  while k < parts.len
+    invariant k <= parts.len
+    decreases parts.len - k
+  {
+    if parts[k].kind == RESISTOR or parts[k].kind == CAPACITOR {
+      let far = other_side(pins, parts[k], net, n);
+      if far < n and not is_rail(nets[far]) and (stirs(pins, p, parts, far, me) or has_steady(pins, p, far)) { return true; }
+    }
+    k += 1;
+  }
+  return false;
+}
+
+// The same, through up to two of them.
+fn swings(nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], net: u64, me: u64) -> (r: bool)
+  requires n <= nets.len and p <= pins.len
+{
+  if net >= n or is_rail(nets[net]) { return false; }
+  if stirs(pins, p, parts, net, me) or has_steady(pins, p, net) { return true; }
+  let mut k: u64 = 0;
+  while k < parts.len
+    invariant k <= parts.len
+    decreases parts.len - k
+  {
+    if parts[k].kind == RESISTOR or parts[k].kind == CAPACITOR {
+      let far = other_side(pins, parts[k], net, n);
+      if far < n and swings_near(nets, n, pins, p, parts, far, me) { return true; }
+    }
+    k += 1;
+  }
+  return false;
+}
+
+// Is there a capacitor from this net to ground or a supply, so that it moves when the power comes?
+fn is_slow(nets: [Net], n: u64, pins: [Pin], parts: [Part], net: u64) -> (r: bool)
+  requires n <= nets.len
+{
+  let mut k: u64 = 0;
+  while k < parts.len
+    invariant k <= parts.len
+    decreases parts.len - k
+  {
+    if parts[k].kind == CAPACITOR {
+      let far = other_side(pins, parts[k], net, n);
+      if far < n and is_rail(nets[far]) { return true; }
+    }
+    k += 1;
+  }
+  return false;
+}
+
+// The one input of this part, or NONE.
+fn input_of(pins: [Pin], p: u64, part: u64) -> (r: u64)
+  requires p <= pins.len
+  ensures r < p or r == NONE
+{
+  let mut k: u64 = 0;
+  while k < p
+    invariant k <= p
+    decreases p - k
+  {
+    if pins[k].part == part and pins[k].role == IN { return k; }
+    k += 1;
+  }
+  return NONE;
+}
+
+// A transistor switches something: its drain is in use and not at ground, and its gate can change. A gate that a supply holds up is right
+// when its source carries a signal, as in a level shifter, and one with a capacitor turns on late.
+fn check_switch(nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], m: u64, want: Want, wants: [Want], w: u64, mut limits: [Limit], mut size: [u64; 12])
+  requires n <= nets.len and p <= pins.len and m <= parts.len and w <= wants.len and fits(size) and limits.len == MAX_LIMITS
+  ensures fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[WANTS] == old(size)[WANTS]
+{
+  if want.pin < p {
+    if pins[want.pin].free { add_limit(mut limits, mut size, 29, want.pin, NONE, 1, 0, 0); }
+    if want.net < n and nets[want.net].ground { add_limit(mut limits, mut size, 25, want.pin, NONE, 1, 0, 0); }
+    let gate = input_of(pins, p, want.part);
+    if gate < p and pins[gate].net < n {
+      let net = pins[gate].net;
+      let up = can_rise(nets, n, pins, p, parts, m, net);
+      let low_side = want.to < n and nets[want.to].ground;
+      let dead = if is_rail(nets[net]) { nets[net].ground or (low_side and not is_switched(wants, w, net)) } else { not swings(nets, n, pins, p, parts, net, want.part) and (not up or (low_side and not is_slow(nets, n, pins, parts, net))) };
+      if dead { add_limit(mut limits, mut size, 70, gate, NONE, 1, 0, 0); }
+    }
+  }
+}
+
+// Is a resistor between these nets?
+fn is_joined(pins: [Pin], parts: [Part], a: u64, b: u64, n: u64) -> (r: bool)
+{
+  let mut k: u64 = 0;
+  while k < parts.len
+    invariant k <= parts.len
+    decreases parts.len - k
+  {
+    if parts[k].kind == RESISTOR and a < n and other_side(pins, parts[k], a, n) == b { return true; }
+    k += 1;
+  }
+  return false;
+}
+
+// Has one connector a pin in both of these nets, for a resistor outside?
+fn leave_together(pins: [Pin], p: u64, a: u64, b: u64) -> (r: bool)
+  requires p <= pins.len and p <= MAX_PINS
+{
+  let mut k: u64 = 0;
+  while k < p
+    invariant k <= p
+    decreases p - k
+  {
+    if pins[k].role == OUTSIDE and pins[k].net == a {
+      let mut i: u64 = 0;
+      while i < p
+        invariant i <= p
+        decreases p - i
+      {
+        if pins[i].role == OUTSIDE and pins[i].net == b and pins[i].part == pins[k].part { return true; }
+        i += 1;
+      }
+    }
+    k += 1;
+  }
+  return false;
+}
+
+fn check_shunt(nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], want: Want, mut limits: [Limit], mut size: [u64; 12])
+  requires n <= nets.len and p <= pins.len and p <= MAX_PINS and fits(size) and limits.len == MAX_LIMITS
+  ensures fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[WANTS] == old(size)[WANTS]
+{
+  if want.net < n and want.to < n {
+    let idle = nets[want.net].ground and nets[want.to].ground;
+    let right = idle or (want.net != want.to and (is_joined(pins, parts, want.net, want.to, n) or leave_together(pins, p, want.net, want.to)));
+    let mut other: u64 = NONE;
+    let mut k: u64 = 0;
+    while k < p
+      invariant k <= p
+      decreases p - k
+    {
+      if pins[k].part == want.part and pins[k].net == want.to and pins[k].role == IN and k != want.pin and other == NONE { other = k; }
+      k += 1;
+    }
+    if not right { add_limit(mut limits, mut size, 71, want.pin, other, 1, 0, 0); }
+  }
+}
+
+// Each pin that measures has a net of its own, and no more voltage than the supply of its chip.
+fn check_read(nets: [Net], n: u64, wants: [Want], w: u64, want: Want, k: u64, mut limits: [Limit], mut size: [u64; 12])
+  requires n <= nets.len and w <= wants.len and k < w and fits(size) and limits.len == MAX_LIMITS
+  ensures fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[WANTS] == old(size)[WANTS]
+{
+  if want.net < n and want.to < n and nets[want.to].source != NONE {
+    add_limit(mut limits, mut size, 33, want.pin, NONE, nets[want.net].high, -1, between(nets[want.to].hard_high, 0, 60_000) + 300);
+    if not is_rail(nets[want.net]) {
+      let mut i: u64 = 0;
+      while i < k
+        invariant i <= k and fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[WANTS] == old(size)[WANTS]
+        decreases k - i
+      {
+        if wants[i].kind == NEED_READ and wants[i].part == want.part and wants[i].net == want.net { add_limit(mut limits, mut size, 72, want.pin, wants[i].pin, 1, 0, 0); }
+        i += 1;
+      }
+    }
+  }
+}
+
+// An input that only starts something when it changes, and that nothing can change.
+fn check_move(nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], want: Want, mut limits: [Limit], mut size: [u64; 12])
+  requires n <= nets.len and p <= pins.len and fits(size) and limits.len == MAX_LIMITS
+  ensures fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[WANTS] == old(size)[WANTS]
+{
+  if want.net < n and not swings(nets, n, pins, p, parts, want.net, want.part) and not (not is_rail(nets[want.net]) and is_slow(nets, n, pins, parts, want.net)) {
+    add_limit(mut limits, mut size, 70, want.pin, NONE, 1, 0, 0);
+  }
+}
+
+// A load behind a connector, such as a motor or a relay, hangs between a supply and the transistor that switches it. The diode beside it says
+// which supply that is, and when the transistor is off its net is that high.
+fn load_voltages(mut nets: [Net], n: u64, pins: [Pin], p: u64, wants: [Want], w: u64)
+  requires n <= nets.len and p <= pins.len and w <= wants.len
+{
+  let mut k: u64 = 0;
+  while k < w
+    invariant k <= w
+    decreases w - k
+  {
+    let k_side = wants[k].net;
+    let a = wants[k].to;
+    if wants[k].kind == NEED_BLOCK and k_side < n and a < n and nets[k_side].source != NONE and not is_rail(nets[a]) {
+      if count_role(pins, p, a, DRAIN) > 0 and count_role(pins, p, a, OUTSIDE) > 0 and nets[a].high < nets[k_side].hard_high { nets[a].high = nets[k_side].hard_high; }
+    }
+    k += 1;
+  }
+}
+
+// An input that only capacitors and diodes reach. When the diodes can only pull it down it never rises, and behind a capacitor nothing says
+// where it rests.
+fn is_adrift(nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], net: u64) -> (r: bool)
+  requires n <= nets.len and p <= pins.len
+{
+  let mut diodes = false;
+  let mut up = false;
+  let mut coupled = false;
+  let mut k: u64 = 0;
+  while k < p
+    invariant k <= p
+    decreases p - k
+  {
+    if pins[k].net == net {
+      if pins[k].part >= parts.len { return false; }
+      let part = parts[pins[k].part];
+      if part.kind == CAPACITOR {
+        let far = other_side(pins, part, net, n);
+        if far < n and not is_rail(nets[far]) { coupled = true; }
+      } else if part.kind == CHIP and part.many == 2 and pins[k].role == PASSIVE {
+        diodes = true;
+        if k == part.first { up = true; }
+      } else if part.kind != CHIP or (pins[k].role != IN and pins[k].role != OPEN) { return false; }
+    }
+    k += 1;
+  }
+  return diodes and (coupled or not up);
+}
+
+fn find_adrift(mut nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part])
+  requires n <= nets.len and p <= pins.len
+{
+  let mut k: u64 = 0;
+  while k < n
+    invariant k <= n
+    decreases n - k
+  {
+    if nets[k].drive == -2 and not is_rail(nets[k]) and is_adrift(nets, n, pins, p, parts, k) { nets[k].drive = -1; }
+    k += 1;
+  }
+}
+
+// A net with only resistors of 1k or more and capacitors, that leads to one other signal at most: a filter or divider that nothing reads.
+// Smaller ones can be a load or damp a line. Two resistors in a row may stand for one value at the pin of a chip.
+fn is_unread(nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], net: u64) -> (r: bool)
+  requires n <= nets.len and p <= pins.len and p <= MAX_PINS
+{
+  let mut way: u64 = NONE;
+  let mut smooth = false;
+  let mut many: u64 = 0;
+  let mut k: u64 = 0;
+  while k < p
+    invariant k <= p and many <= k
+    decreases p - k
+  {
+    if pins[k].net == net {
+      if pins[k].part >= parts.len { return false; }
+      let part = parts[pins[k].part];
+      if part.kind != RESISTOR and part.kind != CAPACITOR { return false; }
+      if part.kind == RESISTOR and part.value < 1_000_000 { return false; }
+      if part.kind == CAPACITOR { smooth = true; }
+      many += 1;
+      let far = other_side(pins, part, net, n);
+      if far < n and not is_rail(nets[far]) {
+        if way != NONE and way != far { return false; }
+        way = far;
+      }
+    }
+    k += 1;
+  }
+  return many >= 2 and (smooth or way == NONE or not has_chip(pins, p, parts, way));
+}
+
+fn has_chip(pins: [Pin], p: u64, parts: [Part], net: u64) -> (r: bool)
+  requires p <= pins.len
+{
+  let mut k: u64 = 0;
+  while k < p
+    invariant k <= p
+    decreases p - k
+  {
+    if pins[k].net == net and pins[k].part < parts.len and parts[pins[k].part].kind != HEADER and parts[pins[k].part].kind != RESISTOR and parts[pins[k].part].kind != CAPACITOR { return true; }
+    k += 1;
+  }
+  return false;
+}
+
+// Is there an output, or a connector, in this net?
+fn drives(pins: [Pin], p: u64, net: u64) -> (r: bool)
+  requires p <= pins.len
+{
+  let mut k: u64 = 0;
+  while k < p
+    invariant k <= p
+    decreases p - k
+  {
+    if pins[k].net == net and (pins[k].role == OUT or pins[k].role == IO or pins[k].role == OUTSIDE) { return true; }
+    k += 1;
+  }
+  return false;
+}
+
+// Is the gate of a P-channel MOSFET in this net?
+fn has_p_gate(wants: [Want], w: u64, net: u64) -> (r: bool)
+  requires w <= wants.len
+{
+  let mut k: u64 = 0;
+  while k < w
+    invariant k <= w
+    decreases w - k
+  {
+    if wants[k].kind == NEED_GATE and wants[k].net == net { return true; }
+    k += 1;
+  }
+  return false;
+}
+
+// Does this MOSFET only pull a signal down? Then a resistor of 1k or more leads from its drain to a supply. The gate of a P-channel MOSFET
+// is no such signal, because that one switches a load.
+fn turns_signal(nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], m: u64, wants: [Want], w: u64, part: u64) -> (r: bool)
+  requires n <= nets.len and p <= pins.len and m <= parts.len and w <= wants.len
+{
+  let mut k: u64 = 0;
+  while k < p
+    invariant k <= p
+    decreases p - k
+  {
+    if pins[k].part == part and pins[k].role == DRAIN and pins[k].net < n and not has_p_gate(wants, w, pins[k].net) {
+      let mut i: u64 = 0;
+      while i < m
+        invariant i <= m
+        decreases m - i
+      {
+        if parts[i].kind == RESISTOR and parts[i].value >= 1_000_000 {
+          let far = other_side(pins, parts[i], pins[k].net, n);
+          if far < n and nets[far].source != NONE { return true; }
+        }
+        i += 1;
+      }
+    }
+    k += 1;
+  }
+  return false;
+}
+
+// Is this the gate of a P-channel MOSFET that nothing switches, as in a protection against a supply that is the wrong way round?
+fn is_still_gate(nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], wants: [Want], w: u64, pin: u64) -> (r: bool)
+  requires n <= nets.len and p <= pins.len and w <= wants.len
+{
+  let mut k: u64 = 0;
+  while k < w
+    invariant k <= w
+    decreases w - k
+  {
+    if wants[k].kind == NEED_GATE and wants[k].pin == pin { return not moves(nets, n, pins, p, parts, wants[k].net, wants[k].part); }
+    k += 1;
+  }
+  return false;
+}
+
+// Another way to use the chip of this part that its nets ask for, or NONE.
+fn way_of(t: [u8], nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], me: u64, chips: [Chip], ground: u64) -> (r: u64)
+  requires n <= nets.len and p <= pins.len and me < parts.len
+{
+  let part = parts[me];
+  if part.kind != CHIP or part.chip >= chips.len or part.first >= 1_000_000 { return NONE; }
+  let mut k: u64 = 0;
+  while k < chips.len
+    invariant k <= chips.len
+    decreases chips.len - k
+  {
+    let c = chips[k];
+    if c.way != 0 and c.many == part.many and c.at < 1_100 and same_name(t, c.from, c.to, chips[part.chip].from, chips[part.chip].to) {
+      let net = net_or_none(pins, part.first + c.at, n);
+      if c.way == GROUNDED and net == ground and net != NONE { return k; }
+      if c.way == JOINED and c.with < 1_100 and net != NONE and net == net_or_none(pins, part.first + c.with, n) { return k; }
+      if c.way == MOVES and moves(nets, n, pins, p, parts, net, me) { return k; }
+    }
+    k += 1;
+  }
+  return NONE;
+}
+
+// Gives each chip the roles and needs of the way in which it is used.
+fn choose_ways(t: [u8], nets: [Net], n: u64, mut pins: [Pin], p: u64, mut parts: [Part], m: u64, chips: [Chip], cpins: [ChipPin], ground: u64)
+  requires n <= nets.len and p <= pins.len and m <= parts.len
+{
+  let mut k: u64 = 0;
+  while k < m
+    invariant k <= m
+    decreases m - k
+  {
+    let way = way_of(t, nets, n, pins, p, parts, k, chips, ground);
+    if way < chips.len {
+      let first = parts[k].first;
+      let base = chips[way].first;
+      let mut i: u64 = 0;
+      while i < chips[way].many and i < 1_100
+        invariant i <= 1_100
+        decreases 1_100 - i
+      {
+        if first < p and i < p - first and base < cpins.len and i < cpins.len - base {
+          let c = cpins[base + i];
+          pins[first + i].role = c.role;
+          pins[first + i].low = c.low;
+          pins[first + i].high = c.high;
+          pins[first + i].amp = c.amp;
+          pins[first + i].signal = c.signal;
+          pins[first + i].steady = c.steady;
+          pins[first + i].domain = if c.domain < 1_100 { first + c.domain } else { NONE };
+        }
+        i += 1;
+      }
+      parts[k].chip = way;
+    }
+    k += 1;
+  }
+}
+
+// Back to nets of which nothing is known.
+fn forget(mut nets: [Net], n: u64)
+  requires n <= nets.len
+{
+  let mut k: u64 = 0;
+  while k < n
+    invariant k <= n
+    decreases n - k
+  {
+    nets[k].hard_high = -1;
+    nets[k].hard_low = -1;
+    nets[k].drive = -1;
+    nets[k].amp = 0;
+    nets[k].source = NONE;
+    nets[k].ground = false;
+    k += 1;
+  }
+}
+
+// Writes the voltages of the nets at the pins, and works out the limits that depend on the supply of a chip.
+fn tell_pins(nets: [Net], n: u64, mut pins: [Pin], p: u64, parts: [Part], wants: [Want], w: u64)
+  requires n <= nets.len and p <= pins.len and w <= wants.len
+{
+  let mut i: u64 = 0;
+  while i < w
+    invariant i <= w
+    decreases w - i
+  {
+    // An input that its chip holds itself may stay unused, when the output that belongs to it is not used either.
+    if wants[i].kind == NEED_REST and wants[i].net == NONE and wants[i].to == NONE and wants[i].pin < pins.len { pins[wants[i].pin].role = OPEN; }
+    i += 1;
+  }
+  let mut k: u64 = 0;
+  while k < p
+    invariant k <= p
+    decreases p - k
+  {
+    let net = net_or_none(pins, k, n);
+    if net < n {
+      pins[k].volt = nets[net].high;
+      pins[k].drive = nets[net].drive;
+      pins[k].fed = nets[net].source != NONE;
+      if is_still_gate(nets, n, pins, p, parts, wants, w, k) { pins[k].drive = -2; }
+    }
+    if OUT <= pins[k].role and pins[k].role <= IN and pins[k].domain != NONE {
+      let feed = net_or_none(pins, pins[k].domain, n);
+      if feed < n and nets[feed].source != NONE {
+        let v = between(nets[feed].hard_high, 0, 60_000);
+        if pins[k].high == 0 { pins[k].high = v + 300; }
+        if pins[k].low == 0 { pins[k].low = v * 7 / 10; }
+        else if pins[k].low > SHARE { pins[k].low = v * between(pins[k].low - SHARE, 0, 100) / 100; }
+      } else { pins[k].high = 60_000; pins[k].low = 0; }
+    }
+    k += 1;
+  }
+}
+
+// Datasheets test LEDs at 20 mA. The lowest limit found for a small one is 25 mA, in microamperes here: Everlight 15-21 and 19-213.
+const LED_LIMIT = 25_000;
+
+// Under this current, in microamperes, an LED counts as dark. No datasheet says where that begins, so it is our own choice: a thousandth of
+// the current at which its brightness is measured, so a few hundredths of a millicandela.
+const LED_DARK = 20;
+
+// What an LED sees on one of its sides: a voltage that is known, and the resistor on the way there. `volt` is -1 when there is no such way.
+struct Side { volt: i64, ohm: i64, part: u64, net: u64 }
+
+// The highest or lowest voltage that a net is given, straight or through a button that is pressed. -1 when that is not known.
+fn given(nets: [Net], n: u64, pins: [Pin], parts: [Part], m: u64, net: u64, high: bool) -> (r: i64)
+  requires n <= nets.len and m <= parts.len and net < n
+{
+  let here = if high { nets[net].hard_high } else { nets[net].hard_low };
+  if here >= 0 { return here; }
+  let mut k: u64 = 0;
+  while k < m
+    invariant k <= m
+    decreases m - k
+  {
+    if parts[k].kind == BUTTON {
+      let far = other_side(pins, parts[k], net, n);
+      if far < n {
+        let there = if high { nets[far].hard_high } else { nets[far].hard_low };
+        if there >= 0 and (nets[far].source != NONE) == high { return there; }
+      }
+    }
+    k += 1;
+  }
+  return -1;
+}
+
+// The lowest supply on the board, or -1.
+fn lowest_supply(nets: [Net], n: u64) -> (r: i64)
+  requires n <= nets.len
+{
+  let mut r: i64 = -1;
+  let mut k: u64 = 0;
+  while k < n
+    invariant k <= n
+    decreases n - k
+  {
+    if nets[k].source != NONE and (r < 0 or nets[k].hard_high < r) { r = nets[k].hard_high; }
+    k += 1;
+  }
+  return r;
+}
+
+// The same for a signal that comes in through a connector: as high as the lowest supply on the board, and as low as ground. Not when the net
+// also has a pin of a chip that is no input, because then something on the board may drive it too.
+fn given_outside(nets: [Net], n: u64, pins: [Pin], parts: [Part], net: u64, high: bool) -> (r: i64)
+  requires n <= nets.len
+{
+  let mut found = false;
+  let mut k: u64 = 0;
+  while k < pins.len
+    invariant k <= pins.len
+    decreases pins.len - k
+  {
+    if pins[k].net == net {
+      if pins[k].role == OUTSIDE { found = true; }
+      else if pins[k].part < parts.len and parts[pins[k].part].kind == CHIP and pins[k].role != IN { return -1; }
+    }
+    k += 1;
+  }
+  if not found { return -1; }
+  return if high { lowest_supply(nets, n) } else { 0 };
+}
+
+// What is known on the board counts first, and only then a signal from outside.
+fn look_side(nets: [Net], n: u64, pins: [Pin], parts: [Part], m: u64, net: u64, high: bool) -> (r: Side)
+  requires n <= nets.len and m <= parts.len
+  ensures -1 <= r.volt and r.volt <= 60_000 and 0 <= r.ohm and r.ohm <= MOST
+{
+  let known = look_way(nets, n, pins, parts, m, net, high, false);
+  // An LED at a select line with a pull-up is lit when the connector pulls the line low, and the other way round with a pull-down.
+  let outer = if net < n and known.part != NONE { given_outside(nets, n, pins, parts, net, high) } else { -1 };
+  if outer >= 0 and (outer > known.volt) == high { return Side { volt: between(outer, 0, 60_000), ohm: 0, part: NONE, net: net }; }
+  if known.volt >= 0 { return known; }
+  return look_way(nets, n, pins, parts, m, net, high, true);
+}
+
+fn look_way(nets: [Net], n: u64, pins: [Pin], parts: [Part], m: u64, net: u64, high: bool, outside: bool) -> (r: Side)
+  requires n <= nets.len and m <= parts.len
+  ensures -1 <= r.volt and r.volt <= 60_000 and 0 <= r.ohm and r.ohm <= MOST
+{
+  if net >= n { return Side { volt: -1, ohm: 0, part: NONE, net: NONE }; }
+  let here = if outside { given_outside(nets, n, pins, parts, net, high) } else { given(nets, n, pins, parts, m, net, high) };
+  if here >= 0 { return Side { volt: between(here, 0, 60_000), ohm: 0, part: NONE, net: net }; }
+  let mut k: u64 = 0;
+  while k < m
+    invariant k <= m
+    decreases m - k
+  {
+    if parts[k].kind == RESISTOR {
+      let far = other_side(pins, parts[k], net, n);
+      if far < n {
+        let there = if outside { given_outside(nets, n, pins, parts, far, high) } else { given(nets, n, pins, parts, m, far, high) };
+        if there >= 0 { return Side { volt: between(there, 0, 60_000), ohm: between(parts[k].value, 0, MOST), part: k, net: far }; }
+      }
+    }
+    k += 1;
+  }
+  return Side { volt: -1, ohm: 0, part: NONE, net: NONE };
+}
+
+// The next LED of a chain: the one whose K is in this net when the way goes to the higher voltage, and whose A is there on the way down.
+fn next_led(pins: [Pin], parts: [Part], m: u64, net: u64, high: bool) -> (r: u64)
+  requires m <= parts.len
+  ensures r == NONE or (r < m and parts[r].first < 1_000_000)
+{
+  let mut k: u64 = 0;
+  while k < m
+    invariant k <= m
+    decreases m - k
+  {
+    if parts[k].kind == LED and parts[k].first < 1_000_000 {
+      let at = if high { parts[k].first + 1 } else { parts[k].first };
+      if at < pins.len and pins[at].net == net { return k; }
+    }
+    k += 1;
+  }
+  return NONE;
+}
+
+// How many pins are in this net.
+fn count_pins(pins: [Pin], net: u64) -> (r: u64)
+  ensures r <= pins.len
+{
+  let mut r: u64 = 0;
+  let mut k: u64 = 0;
+  while k < pins.len
+    invariant k <= pins.len and r <= k
+    decreases pins.len - k
+  {
+    if pins[k].net == net { r += 1; }
+    k += 1;
+  }
+  return r;
+}
+
+// The side of an LED, also when up to 8 more LEDs in series lie on the way there. What they take is counted as if the end were nearer.
+struct Way { side: Side, leds: u64 }
+
+fn look_far(nets: [Net], n: u64, pins: [Pin], parts: [Part], m: u64, start: u64, high: bool) -> (r: Way)
+  requires n <= nets.len and m <= parts.len
+  ensures -1 <= r.side.volt and r.side.volt <= 60_000 and 0 <= r.side.ohm and r.side.ohm <= MOST
+{
+  let mut net = start;
+  let mut taken: i64 = 0;
+  let mut leds: u64 = 0;
+  while leds <= 8
+    invariant leds <= 9 and 0 <= taken and taken <= 10_000 * leds
+    decreases 9 - leds
+  {
+    let side = look_side(nets, n, pins, parts, m, net, high);
+    if side.volt >= 0 {
+      let volt = between(if high { side.volt - taken } else { side.volt + taken }, 0, 60_000);
+      return Way { side: Side { volt: volt, ohm: side.ohm, part: side.part, net: side.net }, leds: leds };
+    }
+    let led = next_led(pins, parts, m, net, high);
+    // Nothing else may be in a net between two LEDs. Else a reversed LED in a matrix finds a way through the others.
+    if led >= m or led == NONE or count_pins(pins, net) != 2 { return Way { side: side, leds: leds }; }
+    taken += between(parts[led].value, 0, 10_000);
+    net = net_or_none(pins, if high { parts[led].first } else { parts[led].first + 1 }, n);
+    leds += 1;
+  }
+  return Way { side: Side { volt: -1, ohm: 0, part: NONE, net: NONE }, leds: leds };
+}
+
+// What an LED does between its two sides: the issue to look for with its limits, the current, and the heat in the resistor.
+// `fit` is the resistor in milliohms that gives about 2 mA, an ordinary light.
+struct Lit { code: u64, have: i64, low: i64, high: i64, amp: i64, heat: i64, fit: u64 }
+
+fn light(a: Side, c: Side, forward: i64) -> (r: Lit)
+  requires -1 <= a.volt and a.volt <= 60_000 and 0 <= a.ohm and a.ohm <= MOST and -1 <= c.volt and c.volt <= 60_000 and 0 <= c.ohm and c.ohm <= MOST
+{
+  if a.volt < 0 or c.volt < 0 { return Lit { code: 50, have: 0, low: 1, high: 1, amp: 0, heat: 0, fit: 0 }; }
+  let need = between(forward, 0, 10_000);
+  let rest = a.volt - c.volt - need;
+  if rest <= 0 { return Lit { code: 52, have: a.volt - c.volt, low: need + 1, high: 60_000, amp: 0, heat: 0, fit: 0 }; }
+  let ohm = plus(a.ohm, c.ohm);
+  if ohm < 1 { return Lit { code: 51, have: 0, low: 1, high: 1, amp: 0, heat: 0, fit: 0 }; }
+  let amp = current_of(rest, ohm);
+  let heat = heat_of(rest, ohm);
+  return Lit { code: 53, have: amp, low: 100, high: 20_000, amp: amp, heat: heat, fit: (rest * 500) as u64 };
+}
+
+// The supply behind two resistors, with an output between them that can only pull low. The light is on while that output is off.
+// While it is on, the resistor at the supply, top, gets the whole voltage.
+struct Past { side: Side, top: u64 }
+
+fn look_past(nets: [Net], n: u64, pins: [Pin], parts: [Part], m: u64, net: u64) -> (r: Past)
+  requires n <= nets.len and m <= parts.len
+  ensures -1 <= r.side.volt and r.side.volt <= 60_000 and 0 <= r.side.ohm and r.side.ohm <= MOST
+{
+  if net < n {
+    let mut k: u64 = 0;
+    while k < m
+      invariant k <= m
+      decreases m - k
+    {
+      if parts[k].kind == RESISTOR {
+        let far = other_side(pins, parts[k], net, n);
+        if far < n and count_role(pins, pins.len, far, DRAIN) > 0 {
+          let there = look_way(nets, n, pins, parts, m, far, true, false);
+          if there.volt > 0 { return Past { side: Side { volt: there.volt, ohm: plus(there.ohm, between(parts[k].value, 0, MOST)), part: k, net: there.net }, top: there.part }; }
+        }
+      }
+      k += 1;
+    }
+  }
+  return Past { side: Side { volt: -1, ohm: 0, part: NONE, net: NONE }, top: NONE };
+}
+
+// Is this net, or one behind a resistor, at an output that can only pull low? A light that something pulls high has found its supply before.
+fn is_sunk(nets: [Net], n: u64, pins: [Pin], parts: [Part], m: u64, net: u64) -> (r: bool)
+  requires n <= nets.len and m <= parts.len
+{
+  if net >= n { return false; }
+  if count_role(pins, pins.len, net, DRAIN) > 0 { return true; }
+  let mut k: u64 = 0;
+  while k < m
+    invariant k <= m
+    decreases m - k
+  {
+    if parts[k].kind == RESISTOR {
+      let far = other_side(pins, parts[k], net, n);
+      if far < n and count_role(pins, pins.len, far, DRAIN) > 0 { return true; }
+    }
+    k += 1;
+  }
+  return false;
+}
+
+fn check_led(mut nets: [Net], n: u64, pins: [Pin], parts: [Part], m: u64, me: u64, mut limits: [Limit], mut size: [u64; 12])
+  requires n <= nets.len and m <= parts.len and me < m and fits(size) and limits.len == MAX_LIMITS
+  ensures fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[WANTS] == old(size)[WANTS] and size[GROUND_NET] == old(size)[GROUND_NET]
+{
+  let part = parts[me];
+  if part.first < 1_000_000 {
+    let up = look_far(nets, n, pins, parts, m, net_or_none(pins, part.first, n), true);
+    let past = up.side.volt < 0 and up.leds == 0;
+    let behind = look_past(nets, n, pins, parts, m, net_or_none(pins, part.first, n));
+    let a = if past { behind.side } else { up.side };
+    let c = look_far(nets, n, pins, parts, m, net_or_none(pins, part.first + 1, n), false).side;
+    let l = light(a, c, part.value);
+    // The current of a chain counts once, at its first LED.
+    if a.net < n and up.leds == 0 { nets[a.net].own = plus(nets[a.net].own, l.amp); }
+    let r = if a.part != NONE { a.part } else { c.part };
+    let most = if r < m { parts[r].heat } else { MOST };
+    let near = net_or_none(pins, part.first, n);
+    let lower = l.code == 50 and c.volt >= 0 and is_sunk(nets, n, pins, parts, m, near);
+    add_soft(mut limits, mut size, if lower { 84 } else { l.code }, me, l.fit, l.have, l.low, l.high, l.code == 53 and l.have <= LED_LIMIT and l.have >= LED_DARK);
+    // Behind two resistors each has only its own part of the heat. The current is rounded up to whole milliamperes.
+    let heat = if past and r < m { shunt_heat(plus(l.amp, 999), parts[r].value) } else { l.heat };
+    add_limit(mut limits, mut size, 54, r, NONE, heat, 0, most);
+    if past and behind.top < m {
+      add_limit(mut limits, mut size, 54, behind.top, NONE, heat_of(between(behind.side.volt, 0, 60_000), between(parts[behind.top].value, 1, MOST)), 0, parts[behind.top].heat);
+    }
+  }
+}
+
+fn least(a: i64, b: i64) -> (r: i64) = if a < b { a } else { b };
+
+// Is one of these nets fed by a charger and the other by the battery?
+fn is_battery(a: Net, b: Net, pins: [Pin]) -> (r: bool)
+{
+  if a.source >= pins.len or b.source >= pins.len { return false; }
+  let x = pins[a.source].battery;
+  let y = pins[b.source].battery;
+  return (x == CHARGER and y == FROM_OUTSIDE) or (y == CHARGER and x == FROM_OUTSIDE);
+}
+
+// The heat of a current in a small resistor.
+fn shunt_heat(amp: i64, ohm: i64) -> (r: i64)
+{
+  let i = between(amp / 1_000, 0, 100_000);
+  return i * i * between(ohm, 0, 1_000_000) / 1_000;
+}
+
+// The heat in a resistor between two nets, at the largest voltage that they can have between them. 0 when one of them is not known.
+fn worst_heat(a_high: i64, a_low: i64, b_high: i64, b_low: i64, ohm: i64) -> (r: i64)
+{
+  if a_high < 0 or b_high < 0 { return 0; }
+  let one = between(a_high, 0, 60_000) - between(b_low, 0, 60_000);
+  let two = between(b_high, 0, 60_000) - between(a_low, 0, 60_000);
+  let most = if one > two { one } else { two };
+  if most <= 0 { return 0; }
+  return heat_of(most, between(ohm, 1, MOST));
+}
+
+// The voltage of a net, or when that is not known the highest supply of the chips that have a pin in it. -1 when there is none.
+fn known_or_worst(nets: [Net], n: u64, pins: [Pin], p: u64, net: u64) -> (r: i64)
+  requires n <= nets.len and p <= pins.len and net < n
+{
+  if nets[net].high >= 0 { return nets[net].high; }
+  let mut r: i64 = -1;
+  let mut k: u64 = 0;
+  while k < p
+    invariant k <= p
+    decreases p - k
+  {
+    if pins[k].net == net and pins[k].role != OUTSIDE {
+      let v = supply_of(pins, p, pins[k].part);
+      if v > r { r = v; }
+    }
+    k += 1;
+  }
+  return r;
+}
+
+// The highest voltage at a power pin of this part, or -1.
+fn supply_of(pins: [Pin], p: u64, part: u64) -> (r: i64)
+  requires p <= pins.len
+{
+  let mut r: i64 = -1;
+  let mut k: u64 = 0;
+  while k < p
+    invariant k <= p
+    decreases p - k
+  {
+    if pins[k].part == part and pins[k].role == POWER and pins[k].volt > r { r = pins[k].volt; }
+    k += 1;
+  }
+  return r;
+}
+
+fn is_rail(net: Net) -> (r: bool) = net.source != NONE or net.ground;
+
+// How many LED pins are in this net, on the side `from` of the LED: 0 is A and 1 is K.
+fn count_leds(pins: [Pin], p: u64, parts: [Part], net: u64, side: u64) -> (r: i64)
+  requires p <= pins.len
+  ensures 0 <= r and r <= p
+{
+  let mut r: i64 = 0;
+  let mut k: u64 = 0;
+  while k < p
+    invariant k <= p and 0 <= r and r <= k
+    decreases p - k
+  {
+    if pins[k].net == net and pins[k].part < parts.len and parts[pins[k].part].kind == LED and parts[pins[k].part].first <= k and k - parts[pins[k].part].first == side { r += 1; }
+    k += 1;
+  }
+  return r;
+}
+
+fn count_role(pins: [Pin], p: u64, net: u64, role: u64) -> (r: i64)
+  requires p <= pins.len
+  ensures 0 <= r and r <= p
+{
+  let mut r: i64 = 0;
+  let mut k: u64 = 0;
+  while k < p
+    invariant k <= p and 0 <= r and r <= k
+    decreases p - k
+  {
+    if pins[k].net == net and pins[k].role == role { r += 1; }
+    k += 1;
+  }
+  return r;
+}
+
+// Is a time or a current set by a resistor at this net? Then its value is checked there.
+fn is_set(pins: [Pin], wants: [Want], w: u64, net: u64) -> (r: bool)
+  requires w <= wants.len
+{
+  if is_time(pins, wants, w, net) { return true; }
+  let mut k: u64 = 0;
+  while k < w
+    invariant k <= w
+    decreases w - k
+  {
+    if wants[k].kind == NEED_BLOCK and wants[k].net != wants[k].to and ((wants[k].net == net and is_time(pins, wants, w, wants[k].to)) or (wants[k].to == net and is_time(pins, wants, w, wants[k].net))) { return true; }
+    k += 1;
+  }
+  return false;
+}
+
+fn is_time(pins: [Pin], wants: [Want], w: u64, net: u64) -> (r: bool)
+  requires w <= wants.len
+{
+  let mut k: u64 = 0;
+  while k < w
+    invariant k <= w
+    decreases w - k
+  {
+    if (wants[k].kind == NEED_TIME and (wants[k].net == net or wants[k].to == net)) or (wants[k].kind == NEED_CURRENT and wants[k].net == net)
+      // The capacitor of a timer at the input that measures it.
+      or (wants[k].kind == NEED_CAPACITOR and wants[k].net == net and wants[k].pin < pins.len and pins[wants[k].pin].role == IN) { return true; }
+    k += 1;
+  }
+  return false;
+}
+
+// Are the chip pins in this net all inputs, with no connector and no button next to them?
+fn only_inputs(pins: [Pin], p: u64, parts: [Part], net: u64) -> (r: bool)
+  requires p <= pins.len
+{
+  let mut some = false;
+  let mut k: u64 = 0;
+  while k < p
+    invariant k <= p
+    decreases p - k
+  {
+    if pins[k].net == net and pins[k].part < parts.len {
+      let kind = parts[pins[k].part].kind;
+      if kind == HEADER or kind == BUTTON or kind == LED or (kind == CHIP and pins[k].role != IN and pins[k].role != OPEN) { return false; }
+      if kind == CHIP { some = true; }
+    }
+    k += 1;
+  }
+  return some;
+}
+
+// Is something in this net that a small resistor to a supply or ground would work against? It is not when the net has only an input and a
+// capacitor to ground or a supply, which the resistor charges, and not at a load behind one connector pin.
+fn is_opposed(nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], net: u64, me: u64) -> (r: bool)
+  requires n <= nets.len and p <= pins.len and p <= MAX_PINS
+{
+  let mut outside: u64 = 0;
+  let mut smooth = false;
+  let mut chip = false;
+  let mut k: u64 = 0;
+  while k < p
+    invariant k <= p and outside <= k
+    decreases p - k
+  {
+    if pins[k].net == net and pins[k].part < parts.len {
+      let part = parts[pins[k].part];
+      if part.kind == BUTTON or part.kind == LED or (part.kind == CHIP and pins[k].role != IN and pins[k].role != OPEN) { return true; }
+      if part.kind == HEADER { outside += 1; }
+      if part.kind == CAPACITOR or (part.kind == RESISTOR and pins[k].part != me) {
+        let far = other_side(pins, part, net, n);
+        // A capacitor between two inputs smooths what is measured between them.
+        if far >= n or (not is_rail(nets[far]) and (part.kind == RESISTOR or not only_inputs(pins, p, parts, far))) { return true; }
+        if part.kind == CAPACITOR { smooth = true; }
+      }
+      if part.kind == CHIP { chip = true; }
+    }
+    k += 1;
+  }
+  return if chip { outside > 0 or not smooth } else { outside != 1 };
+}
+
+// Is there a resistor from this net to ground?
+fn leads_down(nets: [Net], n: u64, pins: [Pin], parts: [Part], net: u64) -> (r: bool)
+  requires n <= nets.len
+{
+  let mut k: u64 = 0;
+  while k < parts.len
+    invariant k <= parts.len
+    decreases parts.len - k
+  {
+    if parts[k].kind == RESISTOR {
+      let far = other_side(pins, parts[k], net, n);
+      if far < n and nets[far].ground { return true; }
+    }
+    k += 1;
+  }
+  return false;
+}
+
+// Is there a resistor from this net to a supply?
+fn leads_up(nets: [Net], n: u64, pins: [Pin], parts: [Part], net: u64) -> (r: bool)
+  requires n <= nets.len
+{
+  let mut k: u64 = 0;
+  while k < parts.len
+    invariant k <= parts.len
+    decreases parts.len - k
+  {
+    if parts[k].kind == RESISTOR {
+      let far = other_side(pins, parts[k], net, n);
+      if far < n and nets[far].source != NONE { return true; }
+    }
+    k += 1;
+  }
+  return false;
+}
+
+// What a pin of a small controller stands at most, in microamperes: 40 mA in the datasheets of the ATtiny85 and the ATmega328P.
+const PIN_LIMIT = 40_000;
+
+fn worst_of(a: i64, b: i64) -> (r: i64) = if a > b { a } else { b };
+
+// Is this the gate of a P-channel switch with a capacitor that makes it slow? The resistor before it has to be large then.
+fn is_slowed(pins: [Pin], parts: [Part], wants: [Want], w: u64, net: u64, n: u64) -> (r: bool)
+  requires w <= wants.len
+{
+  let mut gate = false;
+  let mut k: u64 = 0;
+  while k < w
+    invariant k <= w
+    decreases w - k
+  {
+    if wants[k].kind == NEED_GATE and wants[k].net == net { gate = true; }
+    k += 1;
+  }
+  if not gate { return false; }
+  k = 0;
+  while k < parts.len
+    invariant k <= parts.len
+    decreases parts.len - k
+  {
+    if parts[k].kind == CAPACITOR and other_side(pins, parts[k], net, n) < n { return true; }
+    k += 1;
+  }
+  return false;
+}
+
+// Does a chip measure a current between these two nets? Then the resistor there is small: 10R at most, which is already full at 32 mA.
+fn is_shunt(wants: [Want], w: u64, a: u64, b: u64) -> (r: bool)
+  requires w <= wants.len
+{
+  let mut k: u64 = 0;
+  while k < w
+    invariant k <= w
+    decreases w - k
+  {
+    if wants[k].kind == NEED_SHUNT and ((wants[k].net == a and wants[k].to == b) or (wants[k].net == b and wants[k].to == a)) { return true; }
+    k += 1;
+  }
+  return false;
+}
+
+// A resistor that pulls a signal is from 470R to 470k and one in series with a signal from 10R to 4.7k, unless its line ends with `exact`.
+// Those at an LED, or that set a time or a current, are checked elsewhere.
+fn check_value(nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], me: u64, wants: [Want], w: u64, mut limits: [Limit], mut size: [u64; 12])
+  requires n <= nets.len and p <= pins.len and p <= MAX_PINS and me < parts.len and w <= wants.len and fits(size) and limits.len == MAX_LIMITS
+  ensures fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[WANTS] == old(size)[WANTS] and size[GROUND_NET] == old(size)[GROUND_NET]
+{
+  let part = parts[me];
+  if part.kind == RESISTOR and not part.exact and part.many == 2 and part.first < 1_000_000 {
+    let a = net_or_none(pins, part.first, n);
+    let b = net_or_none(pins, part.first + 1, n);
+    if a < n and b < n and not (is_rail(nets[a]) and is_rail(nets[b])) and not is_set(pins, wants, w, a) and not is_set(pins, wants, w, b) {
+      let lights = count_near(nets[a], pins, p, parts, a) + count_near(nets[b], pins, p, parts, b);
+      // The upper resistor of a divider between two signals may be as large as a pull: the lower one leads from there to ground.
+      let pull = is_rail(nets[a]) or is_rail(nets[b]);
+      let upper = pull or is_slowed(pins, parts, wants, w, a, n) or is_slowed(pins, parts, wants, w, b, n) or leads_down(nets, n, pins, parts, a) or leads_down(nets, n, pins, parts, b)
+        // The lower resistor at a gate with a pull-up, which an open drain pulls down.
+        or (count_role(pins, p, a, DRAIN) > 0 and leads_up(nets, n, pins, parts, b)) or (count_role(pins, p, b, DRAIN) > 0 and leads_up(nets, n, pins, parts, a));
+      let low: i64 = if pull and is_opposed(nets, n, pins, p, parts, if is_rail(nets[a]) { b } else { a }, me) { 470_000 } else { 10_000 };
+      // Against a pull this strong a pin has to carry more than it stands. For two supplies that is another rule.
+      let volt = worst_of(known_or_worst(nets, n, pins, p, a), known_or_worst(nets, n, pins, p, b));
+      let strong = low == 470_000 and current_of(between(volt, 0, 60_000), between(part.value, 1, MOST)) > PIN_LIMIT;
+      if is_shunt(wants, w, a, b) { add_soft(mut limits, mut size, 56, me, NONE, part.value, 0, 10_000, false); }
+      else if lights == 0 { add_soft(mut limits, mut size, 56, me, NONE, part.value, low, if upper { 470_000_000 } else { 4_700_000 }, not strong); }
+    }
+  }
+}
+
+// The LED pins in a net that is no supply and no ground.
+fn count_near(here: Net, pins: [Pin], p: u64, parts: [Part], net: u64) -> (r: i64)
+  requires p <= pins.len
+  ensures 0 <= r and r <= 2 * p
+{
+  if is_rail(here) { return 0; }
+  return count_leds(pins, p, parts, net, 0) + count_leds(pins, p, parts, net, 1);
+}
+
+// Two LEDs behind one resistor share its light unevenly, and an LED straight to ground holds its net so low that no input there reads a 1.
+fn check_shared(nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], me: u64, mut limits: [Limit], mut size: [u64; 12])
+  requires n <= nets.len and p <= pins.len and p <= MAX_PINS and me < parts.len and fits(size) and limits.len == MAX_LIMITS
+  ensures fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[WANTS] == old(size)[WANTS] and size[GROUND_NET] == old(size)[GROUND_NET]
+{
+  if parts[me].first < 1_000_000 {
+    let a = net_or_none(pins, parts[me].first, n);
+    let k = net_or_none(pins, parts[me].first + 1, n);
+    if a < n and k < n and nets[a].hard_high < 0 {
+      // Where LEDs also end in this net, they are lit in turns, as in charlieplexing.
+      let sharing = if count_leds(pins, p, parts, a, 1) > 0 { 1 } else { count_leds(pins, p, parts, a, 0) };
+      add_soft(mut limits, mut size, 57, me, NONE, sharing, 0, 1, true);
+      if nets[k].ground { add_limit(mut limits, mut size, 58, me, NONE, count_role(pins, p, a, IN), 0, 0); }
+    }
+  }
+}
+
+// A button that reaches only resistors to a supply does nothing, and neither does a connector pin with only such a resistor.
+fn check_dead_ends(nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], mut limits: [Limit], mut size: [u64; 12])
+  requires n <= nets.len and p <= pins.len and p <= MAX_PINS and fits(size) and limits.len == MAX_LIMITS
+  ensures fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[WANTS] == old(size)[WANTS] and size[GROUND_NET] == old(size)[GROUND_NET]
+{
+  let mut k: u64 = 0;
+  while k < n
+    invariant k <= n and fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[WANTS] == old(size)[WANTS] and size[GROUND_NET] == old(size)[GROUND_NET]
+    decreases n - k
+  {
+    if not is_rail(nets[k]) and is_dead_end(nets, n, pins, p, parts, k) { add_limit(mut limits, mut size, 48, k, NONE, 1, 0, 0); }
+    if not is_rail(nets[k]) and is_unread(nets, n, pins, p, parts, k) { add_limit(mut limits, mut size, 73, k, NONE, 1, 0, 0); }
+    k += 1;
+  }
+}
+
+// Has this net a pin of a chip or a connector?
+fn is_read(pins: [Pin], p: u64, parts: [Part], net: u64) -> (r: bool)
+  requires p <= pins.len
+{
+  let mut k: u64 = 0;
+  while k < p
+    invariant k <= p
+    decreases p - k
+  {
+    if pins[k].net == net and pins[k].part < parts.len and (parts[pins[k].part].kind == CHIP or parts[pins[k].part].kind == HEADER) { return true; }
+    k += 1;
+  }
+  return false;
+}
+
+fn is_dead_end(nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], net: u64) -> (r: bool)
+  requires n <= nets.len and p <= pins.len and p <= MAX_PINS
+{
+  let mut outside: u64 = 0;
+  let mut buttons: u64 = 0;
+  let mut pulls: u64 = 0;
+  let mut k: u64 = 0;
+  while k < p
+    invariant k <= p and outside <= k and buttons <= k and pulls <= k
+    decreases p - k
+  {
+    if pins[k].net == net and pins[k].part < parts.len {
+      let part = parts[pins[k].part];
+      if part.kind == HEADER { outside += 1; }
+      else if part.kind == BUTTON {
+        buttons += 1;
+        // A button that adds a resistor to a net that a chip or a connector reads, as in a row of buttons on one analog input.
+        let far = other_side(pins, part, net, n);
+        if far < n and not is_rail(nets[far]) and is_read(pins, p, parts, far) { return false; }
+      }
+      else if part.kind == CAPACITOR {
+        let far = other_side(pins, part, net, n);
+        if far < n and not is_rail(nets[far]) { return false; }
+      }
+      else if part.kind == RESISTOR {
+        let far = other_side(pins, part, net, n);
+        // Up to 1k it feeds a load behind the connector, such as the light of a display.
+        if far < n and is_rail(nets[far]) and part.value > 1_000_000 { pulls += 1; } else { return false; }
+      } else { return false; }
+    }
+    k += 1;
+  }
+  return (outside == 0 and buttons > 0) or (outside == 1 and buttons == 0 and pulls == 1);
+}
+
+// The value of all resistors, or capacitors, between two nets that count: the first resistor, and the sum of the capacitors. 0 without one.
+fn value_between(pins: [Pin], parts: [Part], m: u64, kind: u64, a: u64, b: u64, n: u64) -> (r: i64)
+  requires m <= parts.len
+  ensures 0 <= r and r <= MOST
+{
+  let mut r: i64 = 0;
+  let mut k: u64 = 0;
+  while k < m
+    invariant k <= m and 0 <= r and r <= MOST
+    decreases m - k
+  {
+    if parts[k].kind == kind and other_side(pins, parts[k], a, n) == b and b != NONE {
+      if kind == CAPACITOR { r = plus(r, parts[k].value); } else if r == 0 { r = between(parts[k].value, 0, MOST); }
+    }
+    k += 1;
+  }
+  return r;
+}
+
+// The value of the first resistor from this net to a supply, or 0.
+fn pull_value(nets: [Net], n: u64, pins: [Pin], parts: [Part], m: u64, net: u64) -> (r: i64)
+  requires n <= nets.len and m <= parts.len
+  ensures 0 <= r and r <= MOST
+{
+  let mut k: u64 = 0;
+  while k < m
+    invariant k <= m
+    decreases m - k
+  {
+    if parts[k].kind == RESISTOR {
+      let far = other_side(pins, parts[k], net, n);
+      if far < n and nets[far].source != NONE { return between(parts[k].value, 0, MOST); }
+    }
+    k += 1;
+  }
+  return 0;
+}
+
+// Milliohms and picofarads give microseconds, times `factor` thousandths.
+fn time_of(ohm: i64, farad: i64, factor: i64) -> (r: i64)
+  requires 0 <= ohm and ohm <= 4 * MOST and 0 <= farad and farad <= MOST and 0 <= factor and factor <= 2_000
+{
+  let a = between(ohm / 1_000, 0, 100_000_000);
+  let b = between(farad, 0, 10_000_000_000);
+  return a * b / 1_000_000 * factor / 1_000;
+}
+
+// A timer that discharges and measures at one net gives one pulse, of 1.1 RC. Otherwise it goes on and off, every 0.693 (Ra + 2 Rb) C.
+fn check_time(nets: [Net], n: u64, pins: [Pin], parts: [Part], m: u64, want: Want, ground: u64, mut limits: [Limit], mut size: [u64; 12])
+  requires n <= nets.len and m <= parts.len and fits(size) and limits.len == MAX_LIMITS
+  ensures fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[WANTS] == old(size)[WANTS] and size[GROUND_NET] == old(size)[GROUND_NET]
+{
+  if want.part < parts.len and want.net < n and want.to < n {
+    let farad = value_between(pins, parts, m, CAPACITOR, want.to, ground, n);
+    let up = pull_value(nets, n, pins, parts, m, want.net);
+    let across = if want.net == want.to { 0 } else { value_between(pins, parts, m, RESISTOR, want.net, want.to, n) };
+    let time = if want.net == want.to { time_of(up, farad, 1_100) } else if across == 0 or up == 0 { 0 } else { time_of(up + 2 * across, farad, 693) };
+    let aim = between(parts[want.part].time, 0, 1_000_000_000);
+    if farad == 0 or up == 0 or (across == 0 and want.net != want.to) { add_limit(mut limits, mut size, 77, want.part, NONE, if want.net == want.to { 1 } else { 2 }, 0, 0); }
+    else if aim == 0 { add_limit(mut limits, mut size, 65, want.part, NONE, time, 1_000_000_000_000_000_000, 1_000_000_000_000_000_000); }
+    else { add_limit(mut limits, mut size, 64, want.part, NONE, time, aim * 7 / 10, aim * 13 / 10); }
+  }
+}
+
+// Is this the net of the timing capacitor, that of the pin that empties it, or one that a diode joins to it?
+fn is_timing(nets: [Net], n: u64, wants: [Want], w: u64, net: u64, at: u64, empty: u64) -> (r: bool)
+  requires n <= nets.len and w <= wants.len
+{
+  if net >= n or is_rail(nets[net]) { return false; }
+  if net == at or net == empty { return true; }
+  let mut k: u64 = 0;
+  while k < w
+    invariant k <= w
+    decreases w - k
+  {
+    if wants[k].kind == NEED_BLOCK and ((wants[k].net == net and wants[k].to == at) or (wants[k].to == net and wants[k].net == at)) { return true; }
+    k += 1;
+  }
+  return false;
+}
+
+// Diodes, or a capacitor at the supply, at the input that measures the time. All resistors there times the capacitor is near the time, so
+// only a value that is far off shows. With a connector there, a part of the time is set outside of the board.
+fn check_about(nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], m: u64, want: Want, wants: [Want], w: u64, mut limits: [Limit], mut size: [u64; 12])
+  requires n <= nets.len and p <= pins.len and m <= parts.len and w <= wants.len and fits(size) and limits.len == MAX_LIMITS
+  ensures fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[WANTS] == old(size)[WANTS] and size[GROUND_NET] == old(size)[GROUND_NET]
+{
+  let mut outside = false;
+  let mut ohm: i64 = 0;
+  let mut farad: i64 = 0;
+  let mut k: u64 = 0;
+  while k < m
+    invariant k <= m and 0 <= ohm and ohm <= MOST and 0 <= farad and farad <= MOST
+    decreases m - k
+  {
+    if parts[k].first < 1_000_000 and parts[k].many == 2 and (parts[k].kind == RESISTOR or parts[k].kind == CAPACITOR) {
+      let a = net_or_none(pins, parts[k].first, n);
+      let b = net_or_none(pins, parts[k].first + 1, n);
+      if parts[k].kind == CAPACITOR and (a == want.net or b == want.net) { farad = plus(farad, between(parts[k].value, 0, MOST)); }
+      if parts[k].kind == RESISTOR and (is_timing(nets, n, wants, w, a, want.net, want.to) or is_timing(nets, n, wants, w, b, want.net, want.to)) { ohm = plus(ohm, between(parts[k].value, 0, MOST)); }
+    }
+    k += 1;
+  }
+  k = 0;
+  while k < p
+    invariant k <= p
+    decreases p - k
+  {
+    if pins[k].part < parts.len and parts[pins[k].part].kind == HEADER and is_timing(nets, n, wants, w, pins[k].net, want.net, want.to) { outside = true; }
+    k += 1;
+  }
+  let aim = if want.part < parts.len { between(parts[want.part].time, 0, 1_000_000_000) } else { 0 };
+  if aim > 0 and not outside { add_limit(mut limits, mut size, 76, want.part, NONE, time_of(ohm, farad, 1_000), aim / 4, aim * 4); }
+}
+
+// How slowly a gate moves, in microseconds: its capacitors times the smallest resistor that something drives it through. 0 when it is driven straight.
+// The resistor to the supply `home` only holds it.
+fn gate_time(nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], m: u64, gate: u64, home: u64, me: u64) -> (r: i64)
+  requires n <= nets.len and p <= pins.len and m <= parts.len
+{
+  let mut farad: i64 = 0;
+  let mut ohm: i64 = MOST;
+  let mut found = false;
+  let mut k: u64 = 0;
+  while k < m
+    invariant k <= m and 0 <= farad and farad <= MOST and 0 <= ohm and ohm <= MOST
+    decreases m - k
+  {
+    let far = other_side(pins, parts[k], gate, n);
+    if far < n and parts[k].kind == CAPACITOR { farad = plus(farad, between(parts[k].value, 0, MOST)); }
+    if far < n and far != home and parts[k].kind == RESISTOR { ohm = between(least(ohm, parts[k].value), 0, MOST); found = true; }
+    k += 1;
+  }
+  if not found or stirs(pins, p, parts, gate, me) { return 0; }
+  return time_of(ohm, farad, 1_000);
+}
+
+// A gate that needs this long, in microseconds, switches slowly enough: 10k and 100 nF.
+const SLOW_GATE = 1_000;
+
+// A switch that puts an empty capacitor onto the output of a regulator. Both share their charge much faster than the regulator follows. In the
+// simulation of the review, 10 uF before the switch and 3.3 V, the voltage falls to 2.80 V with 2 uF behind it, and to 2.31 V with 5 uF. With 100 nF at
+// the gate and 10k before it the voltage stays at 3.29 V, with 1k it falls to 2.70 V.
+fn check_rush(nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], m: u64, want: Want, wants: [Want], w: u64, ground: u64, mut limits: [Limit], mut size: [u64; 12])
+  requires n <= nets.len and p <= pins.len and m <= parts.len and w <= wants.len and fits(size) and limits.len == MAX_LIMITS
+  ensures fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[WANTS] == old(size)[WANTS] and size[GROUND_NET] == old(size)[GROUND_NET]
+{
+  let mut made = false;
+  if want.to < n {
+    let from = nets[want.to].source;
+    if from < pins.len { if pins[from].part < parts.len { made = parts[pins[from].part].kind == CHIP and pins[from].role == SOURCE; } }
+  }
+  let mut slow = false;
+  let mut k: u64 = 0;
+  while k < w
+    invariant k <= w
+    decreases w - k
+  {
+    if wants[k].kind == NEED_GATE and wants[k].part == want.part and wants[k].net < n {
+      if gate_time(nets, n, pins, p, parts, m, wants[k].net, want.to, want.part) >= SLOW_GATE { slow = true; }
+    }
+    k += 1;
+  }
+  if made and not slow {
+    let before = value_between(pins, parts, m, CAPACITOR, want.to, ground, n);
+    let behind = value_between(pins, parts, m, CAPACITOR, want.net, ground, n);
+    if behind > 0 { add_soft(mut limits, mut size, 78, want.part, NONE, behind, 0, before / 5, true); }
+  }
+}
+
+// A light from an output that is strong only when it is low. A strong pull-up in that net helps it.
+fn check_weak(nets: [Net], n: u64, pins: [Pin], parts: [Part], m: u64, want: Want, mut limits: [Limit], mut size: [u64; 12])
+  requires n <= nets.len and m <= parts.len and fits(size) and limits.len == MAX_LIMITS
+  ensures fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[WANTS] == old(size)[WANTS] and size[GROUND_NET] == old(size)[GROUND_NET]
+{
+  let mut helped = false;
+  // The strongest pull-up: its supply and its value.
+  let mut volt: i64 = 0;
+  let mut pull: i64 = MOST;
+  let mut k: u64 = 0;
+  while k < m
+    invariant k <= m and 0 <= volt and volt <= 60_000 and 1 <= pull and pull <= MOST
+    decreases m - k
+  {
+    if want.kind == NEED_WEAK and parts[k].kind == RESISTOR and parts[k].value < pull and parts[k].value > 0 {
+      let far = other_side(pins, parts[k], want.net, n);
+      if far < n { if nets[far].source != NONE { volt = between(nets[far].hard_high, 0, 60_000); pull = parts[k].value; } }
+    }
+    // A second light from the supply shows the other state.
+    if want.kind == NEED_LOW and parts[k].kind == LED and parts[k].first < 1_000_000 {
+      let c = net_or_none(pins, parts[k].first + 1, n);
+      if c < n and (c == want.net or value_between(pins, parts, m, RESISTOR, c, want.net, n) > 0) { helped = true; }
+    }
+    k += 1;
+  }
+  k = 0;
+  while k < m
+    invariant k <= m and fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[WANTS] == old(size)[WANTS] and size[GROUND_NET] == old(size)[GROUND_NET]
+    decreases m - k
+  {
+    if parts[k].kind == LED and parts[k].first < 1_000_000 and not helped {
+      let a = net_or_none(pins, parts[k].first, n);
+      // A pull-up helps when it alone gives the light enough to see.
+      let lit = want.kind == NEED_WEAK and volt > 0 and current_of(between(volt - between(parts[k].value, 0, 10_000), 0, 60_000), pull) >= 100;
+      if a < n and not lit and (a == want.net or value_between(pins, parts, m, RESISTOR, a, want.net, n) > 0) {
+        let most = between(want.high, 0, 1_000_000);
+        add_soft(mut limits, mut size, if want.kind == NEED_LOW { 83 } else { 80 }, k, NONE, most + 1, 0, most, want.kind == NEED_LOW);
+      }
+    }
+    k += 1;
+  }
+}
+
+// The resistor at the end of a bus.
+fn check_end(nets: [Net], n: u64, pins: [Pin], parts: [Part], m: u64, want: Want, mut limits: [Limit], mut size: [u64; 12])
+  requires n <= nets.len and m <= parts.len and fits(size) and limits.len == MAX_LIMITS
+  ensures fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[WANTS] == old(size)[WANTS] and size[GROUND_NET] == old(size)[GROUND_NET]
+{
+  let mut k: u64 = 0;
+  while k < m
+    invariant k <= m and fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[WANTS] == old(size)[WANTS] and size[GROUND_NET] == old(size)[GROUND_NET]
+    decreases m - k
+  {
+    if parts[k].kind == RESISTOR and not parts[k].exact and want.to < n and other_side(pins, parts[k], want.net, n) == want.to { add_limit(mut limits, mut size, 81, k, NONE, parts[k].value, want.low, want.high); }
+    k += 1;
+  }
+}
+
+// Resistors that lie between two known voltages, and capacitors.
+// A resistor from one supply to another only wastes current, or joins two nets that were meant to be apart. And a capacitor under 1 nF at a
+// supply holds nothing. `exact` at the end of the line says that it is meant.
+fn check_between(nets: [Net], n: u64, pins: [Pin], part: Part, me: u64, mut limits: [Limit], mut size: [u64; 12])
+  requires n <= nets.len and fits(size) and limits.len == MAX_LIMITS
+  ensures fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[WANTS] == old(size)[WANTS] and size[GROUND_NET] == old(size)[GROUND_NET]
+{
+  let first = if part.many == 2 and not part.exact and part.first < 1_000_000 { part.first } else { NONE };
+  let a = net_or_none(pins, first, n);
+  let b = net_or_none(pins, first + 1, n);
+  if a < n and b < n and a != b {
+    let x = nets[a].source;
+    let y = nets[b].source;
+    if part.kind == RESISTOR and x < pins.len and y < pins.len and pins[x].role == SOURCE and pins[y].role == SOURCE { add_soft(mut limits, mut size, 67, me, NONE, 1, 0, 0, true); }
+    if part.kind == CAPACITOR and ((x != NONE and nets[b].ground) or (y != NONE and nets[a].ground)) { add_soft(mut limits, mut size, 68, me, NONE, part.value, 1_000, MOST, true); }
+  }
+}
+
+// Does this pin only measure the voltage of its net?
+fn is_reader(wants: [Want], w: u64, pin: u64) -> (r: bool)
+  requires w <= wants.len
+{
+  let mut k: u64 = 0;
+  while k < w
+    invariant k <= w
+    decreases w - k
+  {
+    if wants[k].kind == NEED_READ and wants[k].pin == pin { return true; }
+    k += 1;
+  }
+  return false;
+}
+
+// Does a resistor hold this net at ground, or with `down` false at a supply, and nothing else can move it but a button?
+fn is_stuck(nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], wants: [Want], w: u64, net: u64, down: bool) -> (r: bool)
+  requires n <= nets.len and p <= pins.len and w <= wants.len
+{
+  let mut held = false;
+  let mut k: u64 = 0;
+  while k < p
+    invariant k <= p
+    decreases p - k
+  {
+    if pins[k].net == net and pins[k].part < parts.len {
+      let other = parts[pins[k].part];
+      if other.kind == RESISTOR {
+        let far = other_side(pins, other, net, n);
+        if far >= n or not is_rail(nets[far]) or nets[far].ground != down { return false; }
+        held = true;
+      } else if other.kind != BUTTON and other.kind != CAPACITOR and not (other.kind == CHIP and (pins[k].role == IN or pins[k].role == IO or is_reader(wants, w, k))) { return false; }
+    }
+    k += 1;
+  }
+  return held;
+}
+
+// A button has to change something: not from ground to a net that a resistor holds at ground anyway, and the same at a supply.
+fn check_press(nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], me: u64, wants: [Want], w: u64, mut limits: [Limit], mut size: [u64; 12])
+  requires n <= nets.len and p <= pins.len and me < parts.len and w <= wants.len and fits(size) and limits.len == MAX_LIMITS
+  ensures fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[WANTS] == old(size)[WANTS] and size[GROUND_NET] == old(size)[GROUND_NET]
+{
+  let part = parts[me];
+  if part.many >= 2 and part.first < 1_000_000 {
+    let a = net_or_none(pins, part.first, n);
+    let b = net_or_none(pins, part.first + 1, n);
+    if a < n and b < n and is_rail(nets[a]) != is_rail(nets[b]) {
+      let down = if is_rail(nets[a]) { nets[a].ground } else { nets[b].ground };
+      if is_stuck(nets, n, pins, p, parts, wants, w, if is_rail(nets[a]) { b } else { a }, down) { add_limit(mut limits, mut size, 69, me, NONE, 1, 0, 0); }
+    }
+  }
+}
+
+fn check_passive(nets: [Net], n: u64, pins: [Pin], p: u64, part: Part, me: u64, mut limits: [Limit], mut size: [u64; 12])
+  requires n <= nets.len and p <= pins.len and p <= MAX_PINS and fits(size) and limits.len == MAX_LIMITS
+  ensures fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[WANTS] == old(size)[WANTS] and size[GROUND_NET] == old(size)[GROUND_NET]
+{
+  if part.many == 2 and part.first < 1_000_000 {
+    let a = net_or_none(pins, part.first, n);
+    let b = net_or_none(pins, part.first + 1, n);
+    if a < n and b < n {
+      let mut code: u64 = 0;
+      let mut have: i64 = 0;
+      let mut low: i64 = 0;
+      let mut high: i64 = 0;
+      if a == b { code = 26; have = 1; }
+      else if part.kind == RESISTOR { code = 54; have = worst_heat(nets[a].hard_high, nets[a].hard_low, nets[b].hard_high, nets[b].hard_low, part.value); high = part.heat;
+        // Between a battery and its charger no more flows than the weaker of them gives.
+        if part.exact and is_battery(nets[a], nets[b], pins) { have = least(have, shunt_heat(least(nets[a].amp, nets[b].amp), part.value)); } }
+      else if part.kind == CAPACITOR {
+        code = 55;
+        have = part.rating;
+        let one = known_or_worst(nets, n, pins, p, a);
+        let two = known_or_worst(nets, n, pins, p, b);
+        low = if one > two { one } else { two };
+        high = MOST;
+      } else if part.kind == BUTTON and ((nets[a].source != NONE and nets[b].ground) or (nets[b].source != NONE and nets[a].ground)) { code = 27; have = 1; }
+      if code != 0 { add_limit(mut limits, mut size, code, me, a, have, low, high); }
+    }
+  }
+}
+
+// Lists what the chips on the board need.
+fn list_wants(parts: [Part], m: u64, pins: [Pin], n: u64, chips: [Chip], needs: [Need], mut wants: [Want], mut size: [u64; 12])
+  requires m <= parts.len and m <= MAX_PARTS and fits(size) and wants.len == MAX_WANTS
+  ensures fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[GROUND_NET] == old(size)[GROUND_NET]
+{
+  let mut k: u64 = 0;
+  while k < m
+    invariant k <= m and fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[GROUND_NET] == old(size)[GROUND_NET]
+    decreases m - k
+  {
+    let part = parts[k];
+    if part.kind == CHIP and part.chip < chips.len and part.first < 1_000_000 {
+      let chip = chips[part.chip];
+      let mut i: u64 = 0;
+      while i < chip.many_needs and i < 200
+        invariant i <= 200 and fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[GROUND_NET] == old(size)[GROUND_NET]
+        decreases 200 - i
+      {
+        if chip.first_need < needs.len and i < needs.len - chip.first_need and size[WANTS] < MAX_WANTS {
+          let need = needs[chip.first_need + i];
+          if need.a < 10_000 {
+            let net = net_or_none(pins, part.first + need.a, n);
+            let to = if need.b < 10_000 { net_or_none(pins, part.first + need.b, n) } else { NONE };
+            wants[size[WANTS]] = Want { kind: need.kind, part: k, pin: part.first + need.a, net: net, to: to, low: need.low, high: need.high, full: need.full, soft: need.soft };
+            size[WANTS] += 1;
+          }
+        }
+        i += 1;
+      }
+    }
+    k += 1;
+  }
+}
+
+// Is this net fed by a switch, which may be off? Then it is no supply for a pull-up.
+fn is_switched(wants: [Want], w: u64, net: u64) -> (r: bool)
+  requires w <= wants.len
+{
+  let mut k: u64 = 0;
+  while k < w
+    invariant k <= w
+    decreases w - k
+  {
+    if wants[k].kind == NEED_FEEDING and wants[k].net == net and wants[k].low == 0 { return true; }
+    k += 1;
+  }
+  return false;
+}
+
+// Does the pin of this want get its power from the supply `rail`? Then a pull-up may go to that supply, also when it is switched, because the
+// chip is off together with it. When the net leaves through a connector, the supply has to leave there too, for what is behind it.
+fn lives_there(pins: [Pin], want: Want, rail: u64) -> (r: bool)
+{
+  if want.pin >= pins.len { return false; }
+  let own = pins[want.pin].domain;
+  if own >= pins.len { return false; }
+  if pins[own].net != rail { return false; }
+  let mut outside = false;
+  let mut out = false;
+  let mut k: u64 = 0;
+  while k < pins.len
+    invariant k <= pins.len
+    decreases pins.len - k
+  {
+    if pins[k].role == OUTSIDE and pins[k].net == want.net { outside = true; }
+    if pins[k].role == OUTSIDE and pins[k].net == rail { out = true; }
+    k += 1;
+  }
+  return out or not outside;
+}
+
+// How many capacitors or resistors of the wanted size lie between the net and the ground, or for a pull-up a supply.
+fn count_helpers(nets: [Net], n: u64, pins: [Pin], parts: [Part], m: u64, want: Want, wants: [Want], w: u64) -> (r: i64)
+  requires n <= nets.len and m <= parts.len and w <= wants.len
+  ensures 0 <= r and r <= m
+{
+  let kind = if want.kind == NEED_CAPACITOR { CAPACITOR } else { RESISTOR };
+  let mut r: i64 = 0;
+  let mut k: u64 = 0;
+  while k < m
+    invariant k <= m and 0 <= r and r <= k
+    decreases m - k
+  {
+    if parts[k].kind == kind and want.low <= parts[k].value and parts[k].value <= want.high {
+      let far = other_side(pins, parts[k], want.net, n);
+      if far < n {
+        if want.kind == NEED_PULL_UP { if nets[far].source != NONE and (not is_switched(wants, w, far) or lives_there(pins, want, far)) { r += 1; } }
+        else if want.to != NONE { if far == want.to { r += 1; } }
+        else if nets[far].ground or (want.kind == NEED_CAPACITOR and nets[far].source != NONE and want.pin < pins.len and pins[want.pin].role == IN) { r += 1; }
+      }
+    }
+    k += 1;
+  }
+  return r;
+}
+
+// How many capacitors are wanted on this net, up to want number k.
+fn count_capacitors(wants: [Want], w: u64, k: u64, net: u64) -> (r: i64)
+  requires w <= wants.len and k < w
+  ensures 0 <= r and r <= k + 1
+{
+  let mut r: i64 = 0;
+  let mut i: u64 = 0;
+  while i <= k
+    invariant i <= k + 1 and 0 <= r and r <= i
+    decreases k + 1 - i
+  {
+    if wants[i].kind == NEED_CAPACITOR and wants[i].net == net and wants[i].to == NONE and (i == k or wants[i].low < 1_000_000) { r += 1; }
+    i += 1;
+  }
+  return r;
+}
+
+// How many pins of other chips, connectors and buttons are in this net.
+fn count_partners(pins: [Pin], p: u64, parts: [Part], net: u64, me: u64, role: u64) -> (r: i64)
+  requires p <= pins.len
+  ensures 0 <= r and r <= p
+{
+  if net == NONE { return 0; }
+  let mut r: i64 = 0;
+  let mut k: u64 = 0;
+  while k < p
+    invariant k <= p and 0 <= r and r <= k
+    decreases p - k
+  {
+    if pins[k].net == net and pins[k].part != me and pins[k].part < parts.len {
+      let kind = parts[pins[k].part].kind;
+      // Two inputs, two outputs or two sensors on a bus have nothing to tell each other.
+      let useless = pins[k].role == OPEN or (role != PASSIVE and pins[k].role == role and (role == IN or role == OUT)) or pins[k].fixed;
+      if (kind == CHIP and not useless) or kind == HEADER or kind == BUTTON { r += 1; }
+    }
+    k += 1;
+  }
+  return r;
+}
+
+// The same, also behind a resistor in series. A supply or ground is no partner.
+fn find_partners(nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], m: u64, net: u64, me: u64, role: u64) -> (r: i64)
+  requires p <= pins.len and n <= nets.len and m <= parts.len
+{
+  if net >= n or nets[net].source != NONE or nets[net].ground { return 0; }
+  let mut r = count_partners(pins, p, parts, net, me, role);
+  let mut k: u64 = 0;
+  while k < m and r == 0
+    invariant k <= m
+    decreases m - k
+  {
+    if parts[k].kind == RESISTOR {
+      let far = other_side(pins, parts[k], net, n);
+      if far < n and nets[far].source == NONE and not nets[far].ground { r = count_partners(pins, p, parts, far, me, role); }
+    }
+    k += 1;
+  }
+  return r;
+}
+
+// What shares the net of a pin that has to be alone: signals, buttons, LEDs, pins of chips with another name, and a supply or ground.
+// Connectors are no strangers, because their names are compared with that of the net.
+fn count_strangers(t: [u8], here: Net, net: u64, pins: [Pin], p: u64, parts: [Part], me: Pin, supply: bool) -> (r: i64)
+  requires p <= pins.len
+  ensures 0 <= r and r <= p + 1
+{
+  let mut r: i64 = if here.ground or (here.source != NONE and not supply) { 1 } else { 0 };
+  if here.source != NONE and supply { return 0; }
+  let mut k: u64 = 0;
+  while k < p
+    invariant k <= p and 0 <= r and r <= k + 1
+    decreases p - k
+  {
+    if pins[k].net == net and pins[k].part < parts.len {
+      let kind = parts[pins[k].part].kind;
+      let role = pins[k].role;
+      if (OUT <= role and role <= DRAIN) or kind == LED or kind == BUTTON { r += 1; }
+      else if kind == CHIP and (role == PASSIVE or role == OPEN) and not same_name(t, pins[k].from, pins[k].to, me.from, me.to) { r += 1; }
+    }
+    k += 1;
+  }
+  return r;
+}
+
+// How many connector pins are in this net.
+fn count_outside(pins: [Pin], p: u64, net: u64) -> (r: i64)
+  requires p <= pins.len
+  ensures 0 <= r and r <= p
+{
+  let mut r: i64 = 0;
+  let mut k: u64 = 0;
+  while k < p
+    invariant k <= p and 0 <= r and r <= k
+    decreases p - k
+  {
+    if pins[k].net == net and pins[k].role == OUTSIDE { r += 1; }
+    k += 1;
+  }
+  return r;
+}
+
+// What a `supply` line feeds has to come in through a connector, and its ground too.
+fn check_ways_in(pins: [Pin], p: u64, parts: [Part], m: u64, ground: u64, mut limits: [Limit], mut size: [u64; 12])
+  requires p <= pins.len and p <= MAX_PINS and m <= parts.len and fits(size) and limits.len == MAX_LIMITS
+  ensures fits(size) and size[PINS] == old(size)[PINS]
+{
+  let mut fed = false;
+  let mut k: u64 = 0;
+  while k < m
+    invariant k <= m and fits(size) and size[PINS] == old(size)[PINS]
+    decreases m - k
+  {
+    if parts[k].kind == FEED and parts[k].first < pins.len {
+      fed = true;
+      let net = pins[parts[k].first].net;
+      add_limit(mut limits, mut size, 63, net, NONE, count_outside(pins, p, net), 1, MOST);
+    }
+    k += 1;
+  }
+  if fed { add_limit(mut limits, mut size, 63, ground, NONE, count_outside(pins, p, ground), 1, MOST); }
+}
+
+// How many wants up to number k ask the same of the same net. Each of them needs a capacitor of its own.
+fn count_same(wants: [Want], w: u64, k: u64) -> (r: i64)
+  requires w <= wants.len and k < w
+  ensures 0 <= r and r <= k + 1
+{
+  let mut r: i64 = 0;
+  let mut i: u64 = 0;
+  while i <= k
+    invariant i <= k + 1 and 0 <= r and r <= i
+    decreases k + 1 - i
+  {
+    if wants[i].kind == wants[k].kind and wants[i].net == wants[k].net and wants[i].low == wants[k].low and wants[i].high == wants[k].high { r += 1; }
+    i += 1;
+  }
+  return r;
+}
+
+// The same behind a small resistor in series, as at the gate of a MOSFET.
+fn count_behind(nets: [Net], n: u64, pins: [Pin], parts: [Part], m: u64, want: Want, wants: [Want], w: u64) -> (r: i64)
+  requires n <= nets.len and m <= parts.len and w <= wants.len
+  ensures 0 <= r and r <= m
+{
+  let mut k: u64 = 0;
+  while k < m
+    invariant k <= m
+    decreases m - k
+  {
+    if parts[k].kind == RESISTOR and parts[k].value <= 1_000_000 {
+      let far = other_side(pins, parts[k], want.net, n);
+      if far < n and not is_rail(nets[far]) {
+        let r = count_helpers(nets, n, pins, parts, m, Want { kind: want.kind, part: want.part, pin: want.pin, net: far, to: want.to, low: want.low, high: want.high, full: 0, soft: false }, wants, w);
+        if r > 0 { return r; }
+      }
+    }
+    k += 1;
+  }
+  return 0;
+}
+
+fn has_steady(pins: [Pin], p: u64, net: u64) -> (r: bool)
+  requires p <= pins.len
+{
+  let mut k: u64 = 0;
+  while k < p
+    invariant k <= p
+    decreases p - k
+  {
+    if pins[k].net == net and pins[k].steady { return true; }
+    k += 1;
+  }
+  return false;
+}
+
+// Is there an output in this net, or behind a small resistor, that always drives it? Then nothing has to pull it to ground.
+fn is_held(nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], m: u64, net: u64) -> (r: bool)
+  requires n <= nets.len and p <= pins.len and m <= parts.len
+{
+  if net >= n { return false; }
+  if has_steady(pins, p, net) { return true; }
+  let mut k: u64 = 0;
+  while k < m
+    invariant k <= m
+    decreases m - k
+  {
+    if parts[k].kind == RESISTOR and parts[k].value <= 1_000_000 {
+      let far = other_side(pins, parts[k], net, n);
+      if far < n and has_steady(pins, p, far) { return true; }
+    }
+    k += 1;
+  }
+  return false;
+}
+
+// Is this gate held by a resistor to a supply, while a pin of a chip pulls it down? Then the MOSFET is on until the chip says otherwise.
+fn is_held_up(nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], m: u64, want: Want, wants: [Want], w: u64) -> (r: bool)
+  requires n <= nets.len and p <= pins.len and m <= parts.len and w <= wants.len
+{
+  if want.net >= n { return false; }
+  let up = Want { kind: NEED_PULL_UP, part: want.part, pin: want.pin, net: want.net, to: NONE, low: want.low, high: want.high, full: 0, soft: false };
+  if count_helpers(nets, n, pins, parts, m, up, wants, w) == 0 and count_behind(nets, n, pins, parts, m, up, wants, w) == 0 { return false; }
+  if is_pushed(pins, p, want.net, NONE) { return true; }
+  let mut k: u64 = 0;
+  while k < m
+    invariant k <= m
+    decreases m - k
+  {
+    if parts[k].kind == RESISTOR and parts[k].value <= 1_000_000 {
+      let far = other_side(pins, parts[k], want.net, n);
+      if far < n and not is_rail(nets[far]) and is_pushed(pins, p, far, NONE) { return true; }
+    }
+    k += 1;
+  }
+  return false;
+}
+
+// The voltage between gate and source of a P-channel MOSFET when it is on. It is only known when nothing divides it.
+fn check_gate(nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], wants: [Want], w: u64, want: Want, k: u64, mut limits: [Limit], mut size: [u64; 12])
+  requires n <= nets.len and p <= pins.len and w <= wants.len and fits(size) and limits.len == MAX_LIMITS
+  ensures fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[WANTS] == old(size)[WANTS]
+{
+  // A gate at another supply switches when that supply comes and goes, as between USB and a battery.
+  let other = want.net < n and want.net != want.to and nets[want.net].source != NONE;
+  if want.net < n and want.to < n and nets[want.to].source != NONE and not other {
+    let top = between(nets[want.to].hard_high, 0, 60_000);
+    let still = is_still_gate(nets, n, pins, p, parts, wants, w, want.pin);
+    if still { add_limit(mut limits, mut size, 66, want.pin, k, top - between(nets[want.net].high, 0, 60_000), want.low, want.high); }
+    else if nets[want.net].hard_low >= 0 { add_limit(mut limits, mut size, 66, want.pin, k, top - between(nets[want.net].hard_low, 0, 60_000), want.low, want.high); }
+  }
+}
+
+// What the wants say about signals that have to change or to be measured.
+fn check_signals(nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], m: u64, wants: [Want], w: u64, ground: u64, mut limits: [Limit], mut size: [u64; 12])
+  requires n <= nets.len and p <= pins.len and p <= MAX_PINS and m <= parts.len and w <= wants.len and fits(size) and limits.len == MAX_LIMITS
+  ensures fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[WANTS] == old(size)[WANTS]
+{
+  let mut k: u64 = 0;
+  while k < w
+    invariant k <= w and fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[WANTS] == old(size)[WANTS]
+    decreases w - k
+  {
+    let want = wants[k];
+    if want.kind == NEED_SWITCH { check_switch(nets, n, pins, p, parts, m, want, wants, w, mut limits, mut size); }
+    if want.kind == NEED_SHUNT { check_shunt(nets, n, pins, p, parts, want, mut limits, mut size); }
+    if want.kind == NEED_READ { check_read(nets, n, wants, w, want, k, mut limits, mut size); }
+    if want.kind == NEED_SAME and want.net != want.to { add_limit(mut limits, mut size, 74, want.pin, k, 1, 0, 0); }
+    if want.kind == NEED_MOVE { check_move(nets, n, pins, p, parts, want, mut limits, mut size); }
+    if want.kind == NEED_FEEDING and want.low == 0 { check_rush(nets, n, pins, p, parts, m, want, wants, w, ground, mut limits, mut size); }
+    if want.kind == NEED_ABOUT and want.net < n { check_about(nets, n, pins, p, parts, m, want, wants, w, mut limits, mut size); }
+    k += 1;
+  }
+}
+
+// Is this the net of the drain of a transistor that switches?
+fn is_switched_low(wants: [Want], w: u64, net: u64) -> (r: bool)
+  requires w <= wants.len
+{
+  let mut k: u64 = 0;
+  while k < w
+    invariant k <= w
+    decreases w - k
+  {
+    if wants[k].kind == NEED_SWITCH and wants[k].net == net { return true; }
+    k += 1;
+  }
+  return false;
+}
+
+// A connector pin that reaches nothing but a diode from ground or from a switch to ground. That is the diode of a motor or relay whose supply was forgotten.
+fn check_unfed(nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], want: Want, mut limits: [Limit], mut size: [u64; 12])
+  requires n <= nets.len and p <= pins.len and fits(size) and limits.len == MAX_LIMITS
+  ensures fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[WANTS] == old(size)[WANTS] and size[GROUND_NET] == old(size)[GROUND_NET]
+{
+  let mut others = false;
+  let mut outside = false;
+  // The connector that the net is on. With a second one, one of them can feed the other.
+  let mut plug: u64 = NONE;
+  let mut k: u64 = 0;
+  while k < p
+    invariant k <= p
+    decreases p - k
+  {
+    if pins[k].net == want.net and k != want.pin {
+      if pins[k].part < parts.len and parts[pins[k].part].kind == HEADER {
+        if outside and pins[k].part != plug { others = true; }
+        outside = true;
+        plug = pins[k].part;
+      } else { others = true; }
+    }
+    k += 1;
+  }
+  if outside and not others { add_limit(mut limits, mut size, 82, want.net, NONE, 1, 0, 0); }
+}
+
+// Checks that look at one pin and the lines that hang on it. They have a loop of their own, because one with more calls is too much for the proof.
+fn check_lines(nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], m: u64, wants: [Want], w: u64, mut limits: [Limit], mut size: [u64; 12])
+  requires n <= nets.len and p <= pins.len and m <= parts.len and w <= wants.len and fits(size) and limits.len == MAX_LIMITS
+  ensures fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[WANTS] == old(size)[WANTS] and size[GROUND_NET] == old(size)[GROUND_NET]
+{
+  let mut k: u64 = 0;
+  while k < w
+    invariant k <= w and fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[WANTS] == old(size)[WANTS] and size[GROUND_NET] == old(size)[GROUND_NET]
+    decreases w - k
+  {
+    let want = wants[k];
+    if (want.kind == NEED_WEAK or want.kind == NEED_LOW) and want.net < n { check_weak(nets, n, pins, parts, m, want, mut limits, mut size); }
+    if want.kind == NEED_BLOCK and want.net < n and want.to < n and want.net != want.to {
+      if (nets[want.to].ground or is_switched_low(wants, w, want.to)) and nets[want.to].source == NONE and nets[want.net].source == NONE { check_unfed(nets, n, pins, p, parts, want, mut limits, mut size); }
+    }
+    if want.kind == NEED_END and want.net < n { check_end(nets, n, pins, parts, m, want, mut limits, mut size); }
+    k += 1;
+  }
+}
+
+fn check_wants(t: [u8], nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], m: u64, wants: [Want], w: u64, ground: u64, mut limits: [Limit], mut size: [u64; 12])
+  requires n <= nets.len and p <= pins.len and p <= MAX_PINS and m <= parts.len and m <= MAX_PARTS and w <= wants.len and w <= MAX_WANTS and fits(size) and limits.len == MAX_LIMITS
+  ensures fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[WANTS] == old(size)[WANTS]
+{
+  let mut k: u64 = 0;
+  while k < w
+    invariant k <= w and fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[WANTS] == old(size)[WANTS]
+    decreases w - k
+  {
+    let want = wants[k];
+    let optional = want.pin < pins.len and pins[want.pin].role == OPEN and want.net == NONE;
+    if want.kind == NEED_TIME { check_time(nets, n, pins, parts, m, want, ground, mut limits, mut size); }
+    if want.kind == NEED_GATE { check_gate(nets, n, pins, p, parts, wants, w, want, k, mut limits, mut size); }
+    if want.kind == NEED_FEEDING { check_fed(nets, n, pins, p, want, mut limits, mut size); }
+    if want.kind == NEED_JOINED and want.net < n and want.net == want.to { add_limit(mut limits, mut size, 40, want.pin, k, nets[want.net].hard_high, 0, want.high); }
+    if want.kind == NEED_APART and want.net != want.to and want.to < n { add_limit(mut limits, mut size, 47, want.pin, k, nets[want.to].hard_high, want.low, 60_000); }
+    if want.kind == NEED_BLOCK and want.net < n and want.to < n and not is_feeding(wants, w, want.pin) {
+      let short = nets[want.to].source != NONE and nets[want.net].hard_low >= 0 and nets[want.net].hard_low < nets[want.to].hard_high;
+      add_limit(mut limits, mut size, 46, want.pin, k, if short { 1 } else { 0 }, 0, 0);
+    }
+    if want.kind == NEED_PARTNER {
+      let role = if want.pin < pins.len { pins[want.pin].role } else { PASSIVE };
+      // A pin without a signal name may stay unused: an output with nc, and an input at a supply or ground.
+      let spare = want.pin < pins.len and pins[want.pin].signal == 0 and ((role == OUT and pins[want.pin].free) or (role == IN and want.net < n and is_rail(nets[want.net])));
+      let have = if spare or optional { 1 } else { find_partners(nets, n, pins, p, parts, m, want.net, want.part, role) };
+      add_limit(mut limits, mut size, 44, want.pin, k, have, 1, MOST);
+    } else if want.kind == NEED_ALONE {
+      if want.pin < pins.len and want.net < n { add_limit(mut limits, mut size, 45, want.pin, k, count_strangers(t, nets[want.net], want.net, pins, p, parts, pins[want.pin], want.low == 1), 0, 0); }
+    } else if (want.kind == NEED_CAPACITOR or want.kind == NEED_PULL_UP or want.kind == NEED_PULL_DOWN) and not optional {
+      let mut have = count_helpers(nets, n, pins, parts, m, want, wants, w);
+      let mut soft = want.soft;
+      let mut need = if want.kind == NEED_CAPACITOR { count_same(wants, w, k) } else { 1 };
+      if want.kind == NEED_CAPACITOR {
+        // Every want on a net should have a capacitor of its own. Two that ask for the same need two, but when their ranges only overlap one
+        // capacitor may be right for both, and there is only a warning.
+        let all = count_helpers(nets, n, pins, parts, m, Want { kind: NEED_CAPACITOR, part: want.part, pin: want.pin, net: want.net, to: NONE, low: 0, high: MOST, full: 0, soft: false }, wants, w);
+        let asked = count_capacitors(wants, w, k, want.net);
+        if want.to == NONE and have >= need and all < asked { have = all; need = asked; soft = true; }
+      } else if want.net < n and (nets[want.net].source != NONE or nets[want.net].ground) {
+        // An input may be tied straight to a supply, such as the gate of a level shifter. Another pin may not.
+        have = if want.pin < pins.len and pins[want.pin].role == IN and nets[want.net].source != NONE { 1 } else { 0 };
+      } else if have == 0 and want.net < n and want.pin < pins.len and (pins[want.pin].role == IN or pins[want.pin].role == IO) {
+        have = count_behind(nets, n, pins, parts, m, want, wants, w);
+        if have == 0 and want.kind == NEED_PULL_DOWN and is_held(nets, n, pins, p, parts, m, want.net) { have = 1; }
+        if have == 0 and want.kind == NEED_PULL_DOWN and pins[want.pin].role == IN and is_held_up(nets, n, pins, p, parts, m, want, wants, w) { have = 1; }
+      }
+      // A transistor in series with the resistor that sets a current switches that current.
+      if have == 0 and want.kind == NEED_PULL_DOWN and want.net < n and want.pin < pins.len and pins[want.pin].role == OPEN {
+        let mut i: u64 = 0;
+        while i < m and have == 0
+          invariant i <= m
+          decreases m - i
+        {
+          if parts[i].kind == RESISTOR and want.low <= parts[i].value and parts[i].value <= want.high {
+            let far = other_side(pins, parts[i], want.net, n);
+            if far < n and can_ground(nets, n, pins, parts, far) { have = 1; }
+          }
+          i += 1;
+        }
+      }
+      if want.kind == NEED_PULL_UP and is_still_gate(nets, n, pins, p, parts, wants, w, want.pin) { have = 1; }
+      if want.soft and have == 0 {
+        // The gate of a small MOSFET that only inverts a signal: nothing runs while it floats at power-up. And a timer that does not use DIS.
+        // But a gate that nothing can bring back up never lets go: that circuit cannot work.
+        if want.kind == NEED_PULL_UP and want.net < n and want.pin < pins.len and pins[want.pin].role == IN { soft = can_rise(nets, n, pins, p, parts, m, want.net); }
+        if want.kind == NEED_PULL_DOWN and turns_signal(nets, n, pins, p, parts, m, wants, w, want.part) { have = 1; }
+        if want.kind == NEED_PULL_UP and want.net == NONE { have = 1; }
+      }
+      add_soft(mut limits, mut size, if want.kind == NEED_CAPACITOR { 41 } else if want.kind == NEED_PULL_UP { 42 } else { 43 }, want.pin, k, have, need, MOST, soft);
+    }
+    k += 1;
+  }
+}
+
+// Is this net at ground, or brought there by a transistor whose source is at ground?
+fn can_ground(nets: [Net], n: u64, pins: [Pin], parts: [Part], net: u64) -> (r: bool)
+  requires n <= nets.len and net < n
+{
+  if nets[net].ground { return true; }
+  let mut k: u64 = 0;
+  while k < pins.len
+    invariant k <= pins.len
+    decreases pins.len - k
+  {
+    if pins[k].net == net and pins[k].role == DRAIN {
+      let mut i: u64 = 0;
+      while i < pins.len
+        invariant i <= pins.len
+        decreases pins.len - i
+      {
+        if pins[i].part == pins[k].part and pins[i].role == PASSIVE and pins[i].net < n and nets[pins[i].net].ground { return true; }
+        i += 1;
+      }
+    }
+    k += 1;
+  }
+  return false;
+}
+
+// The current that a resistor from this net to ground sets: `volt` divided by it. 0 without such a resistor.
+fn set_current(nets: [Net], n: u64, pins: [Pin], parts: [Part], m: u64, net: u64, volt: i64) -> (r: i64)
+  requires n <= nets.len and m <= parts.len
+{
+  let mut k: u64 = 0;
+  while k < m
+    invariant k <= m
+    decreases m - k
+  {
+    if parts[k].kind == RESISTOR {
+      let far = other_side(pins, parts[k], net, n);
+      if far < n and can_ground(nets, n, pins, parts, far) { return between(volt, 0, 1_000_000) * 1_000_000 / between(parts[k].value, 1, MOST); }
+    }
+    k += 1;
+  }
+  return 0;
+}
+
+// Adds up what each net has to give. A regulator takes from its input what it gives at its output: and a diode or switch passes on
+// what is drawn behind it. After eight rounds that is known for up to eight of them behind each other.
+fn add_loads(mut nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], m: u64, wants: [Want], w: u64)
+  requires n <= nets.len and p <= pins.len and m <= parts.len and w <= wants.len
+{
+  let mut k: u64 = 0;
+  while k < p
+    invariant k <= p
+    decreases p - k
+  {
+    let net = net_or_none(pins, k, n);
+    if net < n and pins[k].role == POWER { nets[net].own = plus(nets[net].own, pins[k].amp); }
+    k += 1;
+  }
+  k = 0;
+  while k < w
+    invariant k <= w
+    decreases w - k
+  {
+    let want = wants[k];
+    if want.kind == NEED_CURRENT and want.to < n { nets[want.to].own = plus(nets[want.to].own, set_current(nets, n, pins, parts, m, want.net, want.low)); }
+    k += 1;
+  }
+  let mut round: u64 = 0;
+  while round < 8
+    invariant round <= 8
+    decreases 8 - round
+  {
+    let mut last = [0i64; 400];
+    k = 0;
+    while k < n
+      invariant k <= n
+      decreases n - k
+    {
+      if k < 400 { last[k] = nets[k].load; }
+      nets[k].load = nets[k].own;
+      k += 1;
+    }
+    k = 0;
+    while k < w
+      invariant k <= w
+      decreases w - k
+    {
+      let want = wants[k];
+      if want.kind == NEED_REGULATOR and want.net < n and want.to < n and want.to < 400 { nets[want.net].load = plus(nets[want.net].load, last[want.to]); }
+      if want.kind == NEED_FEEDING and want.to < n and want.net < 400 { nets[want.to].load = plus(nets[want.to].load, last[want.net]); }
+      k += 1;
+    }
+    round += 1;
+  }
+}
+
+// The voltage that a regulator needs between input and output. In some it falls with the current, here to no less than a quarter.
+fn dropout(low: i64, load: i64, full: i64) -> (r: i64)
+{
+  if full <= 0 { return low; }
+  let most = between(low, 0, 60_000);
+  let need = most * between(load, 0, 100_000_000) / between(full, 1, 100_000_000);
+  return between(need, most / 4, most);
+}
+
+// How much less than their full current the chips in this net take on average.
+fn bursts(pins: [Pin], wants: [Want], w: u64, net: u64) -> (r: i64)
+  requires w <= wants.len
+  ensures 0 <= r and r <= 10_000_000 * w
+{
+  let mut r: i64 = 0;
+  let mut k: u64 = 0;
+  while k < w
+    invariant k <= w and 0 <= r and r <= 10_000_000 * k
+    decreases w - k
+  {
+    if wants[k].kind == NEED_AVERAGE and wants[k].net == net and wants[k].pin < pins.len {
+      let full = between(pins[wants[k].pin].amp, 0, 10_000_000);
+      r += full - between(wants[k].low, 0, full);
+    }
+    k += 1;
+  }
+  return r;
+}
+
+fn check_supplies(nets: [Net], n: u64, pins: [Pin], wants: [Want], w: u64, mut limits: [Limit], mut size: [u64; 12])
+  requires n <= nets.len and w <= wants.len and fits(size) and limits.len == MAX_LIMITS
+  ensures fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS]
+{
+  let mut k: u64 = 0;
+  while k < n
+    invariant k <= n and fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS]
+    decreases n - k
+  {
+    if nets[k].source != NONE { add_limit(mut limits, mut size, 60, k, NONE, nets[k].load, 0, nets[k].amp); }
+    k += 1;
+  }
+  k = 0;
+  while k < w
+    invariant k <= w and fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS]
+    decreases w - k
+  {
+    let want = wants[k];
+    if want.kind == NEED_REGULATOR and want.net < n and want.to < n {
+      let drop = between(nets[want.net].hard_high, 0, 60_000) - between(nets[want.to].hard_high, 0, 60_000);
+      let heat = regulator_heat(between(drop, 0, 60_000), between(nets[want.to].load, 0, MOST));
+      add_limit(mut limits, mut size, 61, want.part, NONE, drop, dropout(want.low, nets[want.to].load, want.full), 60_000);
+      let mean = regulator_heat(between(drop, 0, 60_000), between(between(nets[want.to].load, 0, MOST) - bursts(pins, wants, w, want.to), 0, MOST));
+      add_limit(mut limits, mut size, 62, want.part, NONE, mean, 0, want.high);
+      if mean <= want.high { add_soft(mut limits, mut size, 75, want.part, NONE, heat, 0, want.high, true); }
+    }
+    k += 1;
+  }
+}
+
+// An output that always drives its net cannot read a button there, and the button shorts it.
+fn check_buttons(pins: [Pin], p: u64, parts: [Part], mut limits: [Limit], mut size: [u64; 12])
+  requires p <= pins.len and p <= MAX_PINS and fits(size) and limits.len == MAX_LIMITS
+  ensures fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS]
+{
+  let mut k: u64 = 0;
+  while k < p
+    invariant k <= p and fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS]
+    decreases p - k
+  {
+    if pins[k].role == OUT and pins[k].net != NONE {
+      let mut i: u64 = 0;
+      let mut found: i64 = 0;
+      while i < p
+        invariant i <= p
+        decreases p - i
+      {
+        if pins[i].net == pins[k].net and pins[i].part < parts.len and parts[pins[i].part].kind == BUTTON { found = 1; }
+        i += 1;
+      }
+      add_limit(mut limits, mut size, 59, k, NONE, found, 0, 0);
+    }
+    k += 1;
+  }
+}
+
+// Is there a power pin and a capacitor in this net, so that a small resistor in front of it is a filter for the supply?
+fn is_filtered(pins: [Pin], parts: [Part], net: u64) -> (r: bool)
+{
+  let mut power = false;
+  let mut smooth = false;
+  let mut k: u64 = 0;
+  while k < pins.len
+    invariant k <= pins.len
+    decreases pins.len - k
+  {
+    if net != NONE and pins[k].net == net and pins[k].part < parts.len {
+      if pins[k].role == POWER { power = true; }
+      if parts[pins[k].part].kind == CAPACITOR { smooth = true; }
+    }
+    k += 1;
+  }
+  return power and smooth;
+}
+
+// Lets a supply reach what is behind a measuring resistor, of at most 1R and with `exact` in its line, or a filter of at most 100R in front
+// of a power pin. Behind a filter only the current counts that loses at most 0.2 V.
+fn list_shunts(parts: [Part], m: u64, pins: [Pin], n: u64, mut wants: [Want], mut size: [u64; 12])
+  requires m <= parts.len and fits(size) and wants.len == MAX_WANTS
+  ensures fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[GROUND_NET] == old(size)[GROUND_NET]
+{
+  let mut k: u64 = 0;
+  while k < m
+    invariant k <= m and fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS] and size[GROUND_NET] == old(size)[GROUND_NET]
+    decreases m - k
+  {
+    let part = parts[k];
+    if part.kind == RESISTOR and 0 < part.value and part.value <= 100_000 and part.many == 2 and part.first < 1_000_000 and size[WANTS] < MAX_WANTS - 1 {
+      let a = net_or_none(pins, part.first, n);
+      let b = net_or_none(pins, part.first + 1, n);
+      let shunt = part.exact and part.value <= 1_000;
+      let most = if shunt { 100_000_000 } else { 200_000_000 / part.value };
+      if shunt or is_filtered(pins, parts, a) {
+        wants[size[WANTS]] = Want { kind: NEED_FEED, part: k, pin: part.first, net: a, to: b, low: 1, high: most, full: 0, soft: false };
+        size[WANTS] += 1;
+      }
+      if (shunt or is_filtered(pins, parts, b)) and size[WANTS] < MAX_WANTS {
+        wants[size[WANTS]] = Want { kind: NEED_FEED, part: k, pin: part.first + 1, net: b, to: a, low: 1, high: most, full: 0, soft: false };
+        size[WANTS] += 1;
+      }
+    }
+    k += 1;
+  }
+}
+
+// A net with one pin leads nowhere.
+fn check_lonely(nets: [Net], n: u64, pins: [Pin], p: u64, parts: [Part], mut limits: [Limit], mut size: [u64; 12])
+  requires n <= nets.len and p <= pins.len and p <= MAX_PINS and fits(size) and limits.len == MAX_LIMITS
+  ensures fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS]
+{
+  let mut k: u64 = 0;
+  while k < n
+    invariant k <= n and fits(size) and size[PINS] == old(size)[PINS] and size[NETS] == old(size)[NETS] and size[PARTS] == old(size)[PARTS]
+    decreases n - k
+  {
+    let mut found: i64 = 0;
+    // A supply line, and what it reaches. With only the pin where it comes in it feeds nothing.
+    let mut feeds = false;
+    let mut uses: i64 = 0;
+    let mut i: u64 = 0;
+    while i < p
+      invariant i <= p and 0 <= found and found <= i and 0 <= uses and uses <= i
+      decreases p - i
+    {
+      if pins[i].net == k and pins[i].role != SOURCE { found += 1; }
+      else if pins[i].net == k and pins[i].part != NONE { found += 1; }
+      if pins[i].net == k and pins[i].part < parts.len {
+        if parts[pins[i].part].kind == FEED { feeds = true; } else { uses += 1; }
+      }
+      i += 1;
+    }
+    add_limit(mut limits, mut size, 28, k, NONE, found, 2, MOST);
+    if feeds and found >= 2 { add_soft(mut limits, mut size, 79, k, NONE, uses, 2, MOST, true); }
+    k += 1;
+  }
+}
+
+// All of it, in the order in which one thing needs the other.
+fn link(t: [u8], mut nets: [Net], mut pins: [Pin], mut parts: [Part], chips: [Chip], cpins: [ChipPin], needs: [Need], mut wants: [Want], mut limits: [Limit], mut size: [u64; 12])
+  requires fits(size) and nets.len == MAX_NETS and pins.len == MAX_PINS and parts.len == MAX_PARTS and wants.len == MAX_WANTS and limits.len == MAX_LIMITS
+  ensures fits(size) and size[PINS] == old(size)[PINS]
+{
+  let n = size[NETS];
+  let p = size[PINS];
+  let m = size[PARTS];
+  // The first time only to see which supplies there are, and from that how each chip is used.
+  list_wants(parts, m, pins, n, chips, needs, mut wants, mut size);
+  list_shunts(parts, m, pins, n, mut wants, mut size);
+  hard_voltages(mut nets, n, pins, p, size[GROUND_NET], mut wants, size[WANTS]);
+  choose_ways(t, nets, n, mut pins, p, mut parts, m, chips, cpins, size[GROUND_NET]);
+  forget(mut nets, n);
+  size[WANTS] = 0;
+  list_wants(parts, m, pins, n, chips, needs, mut wants, mut size);
+  list_shunts(parts, m, pins, n, mut wants, mut size);
+  settle_joined(mut wants, size[WANTS]);
+  hard_voltages(mut nets, n, pins, p, size[GROUND_NET], mut wants, size[WANTS]);
+  soft_voltages(mut nets, n, pins, p, parts, m);
+  load_voltages(mut nets, n, pins, p, wants, size[WANTS]);
+  find_adrift(mut nets, n, pins, p, parts);
+  tell_pins(nets, n, mut pins, p, parts, wants, size[WANTS]);
+  tell_names(t, nets, n, mut pins, p, parts, wants, size[WANTS]);
+  let mut k: u64 = 0;
+  while k < m
+    invariant k <= m and fits(size) and size[PINS] == p
+    decreases m - k
+  {
+    if parts[k].kind == LED { check_led(mut nets, n, pins, parts, m, k, mut limits, mut size); }
+    if parts[k].kind == LED { check_shared(nets, n, pins, p, parts, k, mut limits, mut size); }
+    check_passive(nets, n, pins, p, parts[k], k, mut limits, mut size);
+    check_value(nets, n, pins, p, parts, k, wants, size[WANTS], mut limits, mut size);
+    check_between(nets, n, pins, parts[k], k, mut limits, mut size);
+    if parts[k].kind == BUTTON { check_press(nets, n, pins, p, parts, k, wants, size[WANTS], mut limits, mut size); }
+    k += 1;
+  }
+  check_wants(t, nets, n, pins, p, parts, m, wants, size[WANTS], size[GROUND_NET], mut limits, mut size);
+  check_signals(nets, n, pins, p, parts, m, wants, size[WANTS], size[GROUND_NET], mut limits, mut size);
+  check_lines(nets, n, pins, p, parts, m, wants, size[WANTS], mut limits, mut size);
+  add_loads(mut nets, n, pins, p, parts, m, wants, size[WANTS]);
+  check_supplies(nets, n, pins, wants, size[WANTS], mut limits, mut size);
+  check_lonely(nets, n, pins, p, parts, mut limits, mut size);
+  check_dead_ends(nets, n, pins, p, parts, mut limits, mut size);
+  check_buttons(pins, p, parts, mut limits, mut size);
+  check_ways_in(pins, p, parts, m, size[GROUND_NET], mut limits, mut size);
+}
