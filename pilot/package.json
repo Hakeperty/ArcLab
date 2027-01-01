@@ -1,5 +1,5 @@
 {
-  "name": "arclab-checker",
+  "name": "arclab",
   "private": true,
   "description": "tscircuit without a layout, to read a design",
   "dependencies": {

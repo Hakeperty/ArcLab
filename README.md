@@ -1,4 +1,4 @@
-# ArcLab checker
+# ArcLab
 
 A command line checker for circuit boards that AI models design in [tscircuit](https://tscircuit.com). tscircuit does the pins, placement and wiring. ArcLab says what is
 wrong with the circuit.
@@ -11,8 +11,8 @@ You need Linux on x86-64 with Git, Python 3 and `unshare`, and Node.js 22 or new
 
 ```console
 $ git clone https://github.com/Hakeperty/ArcProof arcproof
-$ git clone https://github.com/Hakeperty/ArcLab-checker
-$ cd ArcLab-checker
+$ git clone https://github.com/Hakeperty/ArcLab
+$ cd ArcLab
 $ sh build.sh
 proven and built: build/arclab-check
 $ (cd pilot && npm ci)
