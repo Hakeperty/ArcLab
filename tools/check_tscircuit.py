@@ -273,6 +273,10 @@ def check(text, more=()):
         found[i] = line + (f" [{arc.splitlines()[int(at[1]) - 1]}]" if at else "")
     if problems and found[:1] == ["ok"]:
         found = found[1:]
+    # Who got a chip wrong often does not know its pins.
+    chips = library()
+    notes += [f"{n} is {chip}. Its pins: " + ", ".join(f"{a} {b[0]}" for a, b in sorted(chips[chip].items(), key=lambda x: (len(x[0]), x[0])))
+              for n, chip in re.findall(r"^part (\w+) (\S+)$", arc, re.M) if chip in chips and any(re.search(rf"\b{n}\b", x) for x in problems + found)]
     return (1 if problems else r.returncode), problems + found + [f"tscircuit: {p}" for p in out["problems"] if p not in problems and not BESIDE_US.search(p)] + [f"note: {n}" for n in notes], arc
 
 

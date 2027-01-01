@@ -138,6 +138,8 @@ SMALL = [
     ("nc for a pin that is connected", "// arclab: supply", "// arclab: nc R1.pin1\n// arclab: supply", 1, "R1.1 is in a net and also marked with noConnect"),
     ("a diode the wrong way round", 'pin1: "net.VCC", pin2: "net.LIGHT" }} />', 'pin1: "net.V2", pin2: "net.LIGHT" }} />\n    <diode name="D2" manufacturerPartNumber="1N4148W" '
      'footprint="sod123" connections={{ cathode: "net.VCC", anode: "net.V2" }} />', 1, "D"),
+    ("a chip with its pins mixed up", "  </board>", '    <chip name="U1" manufacturerPartNumber="AP2112K-3.3" footprint="sot23-5" connections={{ pin1: "net.GND", pin2: "net.VCC", pin3: "net.VCC" }} />\n  </board>', 1,
+     "note: U1 is ap2112k-3.3. Its pins: 1 VIN, 2 GND"),
     ("a diode the right way round", 'pin1: "net.VCC", pin2: "net.LIGHT" }} />', 'pin1: "net.V2", pin2: "net.LIGHT" }} />\n    <diode name="D2" manufacturerPartNumber="1N4148W" '
      'footprint="sod123" connections={{ anode: "net.VCC", cathode: "net.V2" }} />', 0, "ok"),
 ]
